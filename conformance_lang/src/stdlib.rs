@@ -39,6 +39,15 @@ pub fn matches(pattern: &str) -> Result<Refine<str>, regex::Error> {
     Ok(refine(move |value| regex.is_match(value)))
 }
 
+/// `Refine str` that may answer Undecidable — the law's `a → Score`.
+pub fn refine_score(
+    check: impl Fn(&str) -> crate::absval::Score + Send + Sync + 'static,
+) -> Refine<str> {
+    Refine::pack(Invariant::Refine(crate::ir::RefineFn::from_score::<String>(
+        check,
+    )))
+}
+
 /// `Refine a` when lift / the caller names `a` (`refine_on::<i32>(|n| …)`).
 pub fn refine_on<A: crate::absval::PhotoArg + ?Sized>(
     check: impl Fn(&A) -> bool + Send + Sync + 'static,

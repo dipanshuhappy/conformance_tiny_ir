@@ -6,15 +6,17 @@
 
 mod absval;
 mod check;
+mod frontend;
 mod ir;
 mod observe;
 mod stdlib;
 mod unfold;
 
-pub use absval::{AbsVal, ApplyErr, Photo, PhotoArg};
+pub use absval::{fail, pass, undecidable, AbsVal, ApplyErr, Photo, PhotoArg, Score};
 pub use check::{
     eval_rewrite, eval_rewrites, eval_schema, CheckReport, Finding, FindingKind, Skip,
 };
+pub use frontend::{BuildError, FieldData, InvData, Refines, RewriteData, SchemaData};
 pub use ir::{
     Compose, Field, Form, Invariant, Locator, Predicate, Refine, RefineFn, Rewrite, Schema,
     ValueCtx, WireMeta,
@@ -22,7 +24,7 @@ pub use ir::{
 pub use observe::{observe, Fact, WireFragment};
 pub use stdlib::{
     absent, all, at, defined, matches, nested, one_of, or_absent, pred_defined, pred_eq, pred_in,
-    pred_not, refine, refine_on, rewrite, shape, unique, when, width,
+    pred_not, refine, refine_on, refine_score, rewrite, shape, unique, when, width,
 };
 pub use unfold::{eval_crate, eval_tree, eval_unfold, eval_unfold_named, unfold, Observation};
 

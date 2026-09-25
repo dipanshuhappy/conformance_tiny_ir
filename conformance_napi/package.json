@@ -1,0 +1,7 @@
+{
+  "name": "conformance-napi",
+  "version": "0.1.0",
+  "private": true,
+  "main": "conformance.node",
+  "scripts": { "test": "node test.mjs" }
+}

@@ -61,6 +61,11 @@ all                   =  And of two refines
 Single                =  Refine (this ctor)     -- not a list
 ```
 
+`refine(|x| bool)` is sugar for the refines that **cannot** be Undecidable —
+the check is total on a Known value, and `apply` has already ruled out Unknown /
+Absent / unobserved before it runs. `refine_score(|x| Score)` is the law's own
+form, for a refine that may fail to decide on its own (a host out of reach).
+
 `s : String` only when the refine is `Refine String`. `apply` unwraps the photo **as `a`**:
 
 ```text
@@ -80,6 +85,99 @@ apply _ Unknown     = Undecidable
 **Regex sugar:** `matches(pattern)` compiles `pattern` once when Schema is built and returns `Refine<str>`. Matching is against the whole string. An invalid pattern is a Schema-construction error; it never becomes `Fail`. YAML `matches:` lowers here. This is sugar, not an `Invariant` arm.
 
 Not in the kernel: `shape` as `#`, `#[len]` as UUID (wire), rustc `typeof` as *P*.
+
+---
+
+## Frontend
+
+A **frontend** writes a Schema from data. `#[derive(Schema)]` is one; recon's
+generated yaml is another; a runtime schema library would be a third. A frontend
+is not a checker — it produces the one `Schema` that Eval already scores.
+
+Only `Refine` is not data. It is a live `a → Score`, so it crosses no language
+boundary — the same wall `quote_inv` hits at expand time. `InvData` is
+`Invariant` with that one arm replaced by two that **are** data:
+
+```text
+Matches(pattern)  →  the frontend builds the refine   -- pattern is data; no host
+Refine(name)      →  the consumer resolves the name   -- Refines table, at build
+```
+
+`Locator` · `Predicate` · `WireMeta` · `Form` already are data. They are reused,
+not mirrored. `Nested` recurses and a `rewrite`'s `then` resolves on the same
+pass — a name is resolved wherever it sits.
+
+The name never enters the Schema. `SchemaData::build(&Refines)` resolves it, and
+an unresolved name is a **Schema-construction error** — the same class as an
+invalid `matches` pattern, never a `Fail`. Not a dropped invariant: a dropped
+invariant is a Schema that is green and *cannot go red*.
+
+Capability is how much of a source lowers, not a second kernel:
+
+| A source that gives… | Lands as | Scored |
+|---|---|---|
+| quotable data (`one_of`, `defined`, `shape`, `at`/`width`, `when`, …) | those arms | expand-time driver **and** Eval |
+| a pattern | `Matches` → `Refine str` | runtime Eval |
+| a domain name | `Refines` lookup → that `Refine a` | runtime Eval |
+| only a validator | one `Refine` on the record photo | **not reachable yet** |
+
+The last rung needs no new arm — it is the coarsest legal region, not a special
+case — but it is not built: `Photo` is implemented for `String` only, so a
+refine over `AbsVal::Record` cannot be named. That is the `lift(struct S) →
+Refine (photo of S)` hole, not a frontend hole.
+
+`Refines` is the consumer's table; this crate still owns no `uuid` / `eci`.
+
+### Host
+
+A **host** is a frontend in another language. Its named refines resolve to a
+*handle*, not to a value: the Schema holds an `id`, and the host's own callables
+live only for the span of one Eval. So the Schema stays `Send + Sync` and
+cacheable, patterns compile once, and no foreign value is ever stored in it.
+That is the whole reason the boundary needs no `unsafe`.
+
+Across that boundary the contract is `Known string → bool`, because `apply`
+decides Unknown / Absent / unobserved before the host is ever called.
+
+One rule sorts every other case: **what depends on this value is a Score; what
+is wrong with the caller's wiring throws.** Wiring is not a fact about the
+photo, so it may not become Undecidable — that would score green on a Schema
+that could never have gone red, which is the unknown-name hole moved from build
+time to Eval.
+
+| At the boundary | Depends on the value? | Result |
+|---|---|---|
+| a cited name with no implementation, or no impls at all | no | throw |
+| an implementation that is not callable | no | throw |
+| a photo in the wrong shape | no | throw |
+| the host threw for this value | yes | Undecidable |
+| the host answered a non-boolean for this value | yes | Undecidable |
+| the host answered `false` | yes | Fail |
+
+Coercing that non-boolean is exactly how Unknown becomes Fail. Refuse it. The
+promise is checked both ways: a name the Schema cites but the host did not
+promise fails the build; a name the host promised but did not supply fails the
+Eval.
+
+Unknown is a fact about the **observation**, not a value, so it stays out of
+the value tree — no in-tree marker can avoid colliding with a real key:
+
+```json
+{ "values": { "kind": "hi", "name": null }, "unknown": ["session", "report.code"] }
+```
+
+In `values` a **missing key** is unobserved and `null` is Absent. `unknown`
+lists paths; a nested path creates its parent Record, because the write was
+observed. A path in both is an error, not last-write-wins. An array element
+cannot be marked Unknown from JSON — mark the array, or a field of a record
+inside it.
+
+The host table is a stack. It is lent out of its cell while the host runs, so a
+refine that calls Eval again installs its own table and hands the outer one
+back.
+
+`conformance_napi` is one host. It is a consumer, like recon — not a second
+checker and not a kernel arm.
 
 ---
 
@@ -178,6 +276,7 @@ The recon **plugin** is this algebra on tape. This repo is the language; `enforc
 
 ```text
 guide / yaml     →  Schema          -- generated; never hand-edit
+refine: <name>   →  Refines         -- resolved at build; unknown = build error
 tracs_layout.json →  Observe .with_wire
 compute_field     →  Observe phone book (literals in helpers)
 tracs.yaml        →  Observe constants
@@ -214,8 +313,15 @@ What the plugin has that this crate does not: spec generation, layout-file Obser
 3. **Law in sugar** — `when(P, I)` photo; `when(P, rewrite I)` edit; tiling; `refine`; `unique`; list `one_of` each.
 4. **Nested** — `AbsVal::Record`; lift walks a Schema struct (`report.code`). `#[leaf]` opts out. Sums / leaves / structs without Schema are not walked.
 5. **Recon YAML** — all legality is under generated `schemas`: locators plus `one_of` / `matches` / `defined` / `unique` / `when`, transitions as `rewrites`, and consumer predicate names as `refine`. Recon resolves those names to `Refine a`; they are not kernel arms. Layout, runtime config and Rust sources are Observe backends for the same Eval.
+6. **Frontend** — `SchemaData` / `InvData` / `Refines`: data lowers to `Schema`; a domain
+   name resolves at build; unknown name or bad pattern is a build error, not a dropped
+   invariant. `Refine` is the only arm that does not cross.
+7. **Host** — `refine_score` is `a → Score`; a foreign host resolves a name to an id and its
+   callables live for one Eval. Value-dependent non-answers are Undecidable; wiring errors
+   throw. Unknown crosses outside the value tree.
+   `serde` is an optional feature: the data form crosses, the kernel gains no dependency.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
+**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book; `Photo` for `AbsVal::Record` so a whole-record validator is one `Refine`. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting Ampere `map()`.
 

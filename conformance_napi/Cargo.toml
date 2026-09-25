@@ -1,0 +1,18 @@
+[package]
+name = "conformance_napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Node binding for the conformance IR"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+conformance_lang = { path = "../conformance_lang", features = ["serde"] }
+napi = { version = "2", default-features = false, features = ["napi4"] }
+napi-derive = "2"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"

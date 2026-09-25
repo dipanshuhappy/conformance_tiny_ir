@@ -29,12 +29,30 @@ pub enum ApplyErr {
     Undecidable(String),
 }
 
+/// `Pass | Fail | Undecidable`. A refine is `a → Score`; `bool` is only sugar
+/// for the arms that cannot be Undecidable.
+pub type Score = Result<(), ApplyErr>;
+
+pub fn pass() -> Score {
+    Ok(())
+}
+
+pub fn fail(why: impl Into<String>) -> Score {
+    Err(ApplyErr::Fail(why.into()))
+}
+
+/// The refine itself could not decide — *not* a Fail. A host we cannot reach
+/// is the same fact as a photo we cannot read.
+pub fn undecidable(why: impl Into<String>) -> Score {
+    Err(ApplyErr::Undecidable(why.into()))
+}
+
 /// How `AbsVal` becomes `A`. Lift picks `A`; `refine(|x|)` is `Fn(&A::Arg)`.
 ///
 /// Photo `Known` is still `String` — other `A`s wait on a richer photo.
 pub trait Photo: Sized + 'static {
-    type Arg: ?Sized + Send + Sync + 'static;
-    fn apply(val: &AbsVal, check: impl Fn(&Self::Arg) -> bool) -> Result<(), ApplyErr>;
+    type Arg: ?Sized + Send + Sync + std::fmt::Debug + 'static;
+    fn apply(val: &AbsVal, check: impl Fn(&Self::Arg) -> Score) -> Score;
 }
 
 /// The `x` in `refine(|x|)`. rustc types this from the closure; lift maps field → this.
@@ -48,15 +66,9 @@ impl PhotoArg for str {
 
 impl Photo for String {
     type Arg = str;
-    fn apply(val: &AbsVal, check: impl Fn(&str) -> bool) -> Result<(), ApplyErr> {
+    fn apply(val: &AbsVal, check: impl Fn(&str) -> Score) -> Score {
         match val {
-            AbsVal::Known(s) => {
-                if check(s) {
-                    Ok(())
-                } else {
-                    Err(ApplyErr::Fail(format!("= {s:?}")))
-                }
-            }
+            AbsVal::Known(s) => check(s),
             AbsVal::Unknown => Err(ApplyErr::Undecidable("value Unknown".into())),
             AbsVal::Absent => Err(ApplyErr::Fail("is absent".into())),
             AbsVal::Array(xs) => apply_str_each(xs, &check),
@@ -66,15 +78,15 @@ impl Photo for String {
     }
 }
 
-fn apply_str_each(xs: &[AbsVal], check: &dyn Fn(&str) -> bool) -> Result<(), ApplyErr> {
+fn apply_str_each(xs: &[AbsVal], check: &dyn Fn(&str) -> Score) -> Score {
     let mut und = None;
     for x in xs {
         match x {
-            AbsVal::Known(s) => {
-                if !check(s) {
-                    return Err(ApplyErr::Fail(format!("= {s:?}")));
-                }
-            }
+            AbsVal::Known(s) => match check(s) {
+                Ok(()) => {}
+                Err(e @ ApplyErr::Fail(_)) => return Err(e),
+                Err(e) => und = Some(e),
+            },
             AbsVal::Unknown => {
                 und = Some(ApplyErr::Undecidable("value Unknown".into()));
             }

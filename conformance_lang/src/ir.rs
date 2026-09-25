@@ -4,22 +4,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::absval::{AbsVal, ApplyErr, Photo};
+use crate::absval::{AbsVal, ApplyErr, Photo, Score};
 
 /// Type-erased `Refine a`. Typed at the call: `refine(|x|)`.
 #[derive(Clone)]
 pub struct RefineFn {
-    apply: Arc<dyn Fn(&AbsVal) -> Result<(), ApplyErr> + Send + Sync>,
+    apply: Arc<dyn Fn(&AbsVal) -> Score + Send + Sync>,
 }
 
 impl RefineFn {
+    /// `bool` sugar: a check that is total on a Known value.
     pub fn new<A: Photo>(check: impl Fn(&A::Arg) -> bool + Send + Sync + 'static) -> Self {
+        Self::from_score::<A>(move |x| {
+            if check(x) {
+                Ok(())
+            } else {
+                Err(ApplyErr::Fail(format!("= {x:?}")))
+            }
+        })
+    }
+
+    /// The law: `a → Score`. A refine that may be Undecidable of its own accord
+    /// — a host-backed refine whose host is out of reach is the case.
+    pub fn from_score<A: Photo>(
+        check: impl Fn(&A::Arg) -> Score + Send + Sync + 'static,
+    ) -> Self {
         Self {
             apply: Arc::new(move |val| A::apply(val, |x| check(x))),
         }
     }
 
-    pub fn run(&self, val: &AbsVal) -> Result<(), ApplyErr> {
+    pub fn run(&self, val: &AbsVal) -> Score {
         (self.apply)(val)
     }
 }
@@ -89,6 +104,7 @@ pub struct Field {
     pub wire: Option<WireMeta>,
 }
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct WireMeta {
     pub pos: Option<usize>,
@@ -96,7 +112,9 @@ pub struct WireMeta {
 }
 
 /// How to find the field on the value / wire.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Locator {
     Path(String),
     Wire(String),
@@ -143,14 +161,18 @@ pub enum Invariant {
     Any(Vec<Invariant>),
 }
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Form {
     Scalar,
     Array,
 }
 
 /// `ctx → Bool`
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Predicate {
     Eq {
         field: String,
