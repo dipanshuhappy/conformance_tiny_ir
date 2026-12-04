@@ -2,12 +2,13 @@
 //! follow Known callee writes. Not the camera: layout and live Observe
 //! never enter here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
+use syn::visit::Visit;
 use syn::{
     parse_str, Attribute, BinOp, Block, Expr, ExprLit, FnArg, ImplItem, Item, ItemImpl, Lit,
     Member, Pat, Stmt, Token, Type,
@@ -16,9 +17,14 @@ use syn::{
 use crate::absval::{AbsVal, Atom};
 use crate::ir::{Schema, ValueCtx};
 use crate::observe::Fact;
-use crate::{eval_rewrites, eval_schema, CheckReport, Skip};
+use crate::{eval_rewrites, eval_schema, CheckReport, Finding, Skip};
 
 const FOLLOW_DEPTH: usize = 8;
+
+/// A loop is followed until no new photo appears at its top. That always ends
+/// while fields hold literals from the source; this is the cut-off for a loop
+/// that keeps making new ones. Past it the walk forgets instead of guessing.
+const LOOP_PHOTOS: usize = 32;
 
 /// One path's snapshot of the schema value.
 #[derive(Debug, Clone)]
@@ -40,8 +46,36 @@ struct FnDef {
 struct Path {
     label: String,
     ctx: ValueCtx,
+    /// The fn has returned: this photo is an ending.
     done: bool,
+    /// Not going on to the next line, and not returning: on its way to the
+    /// end of a loop.
+    jump: Option<Jump>,
     rewrites: CheckReport,
+}
+
+/// `break` or `continue`, and the loop it names (`None` is the nearest one).
+enum Jump {
+    Break(Option<String>),
+    Continue(Option<String>),
+}
+
+impl Jump {
+    /// This jump is for the loop called `name`.
+    fn is_for(&self, name: &Option<String>) -> bool {
+        let (Jump::Break(to) | Jump::Continue(to)) = self;
+        to.is_none() || to == name
+    }
+}
+
+/// When a loop body runs.
+enum Trips<'e> {
+    /// `while cond`: each trip is one more `if cond`.
+    While(&'e Expr),
+    /// `for`: no trip, or more. The walk cannot read which.
+    Maybe,
+    /// `loop`: the body always runs. Only `break` or `return` leaves.
+    Always,
 }
 
 impl Path {
@@ -50,9 +84,185 @@ impl Path {
             ctx,
             label,
             done,
+            jump: None,
             rewrites: CheckReport::default(),
         }
     }
+}
+
+/// What an expression the walk does not follow could write of the subject.
+///
+/// It is a reading of the syntax, so it leans one way: anything that could be
+/// a write counts as one. A place is written when it is assigned, borrowed
+/// `&mut`, or has a method called on it that is not known to only read.
+struct Scan<'a> {
+    subject: &'a str,
+    /// `&mut subject` went somewhere: any field may have been written.
+    all: bool,
+    fields: BTreeSet<String>,
+}
+
+impl<'a> Scan<'a> {
+    fn of(subject: &'a str) -> Self {
+        Scan {
+            subject,
+            all: false,
+            fields: BTreeSet::new(),
+        }
+    }
+
+    /// `place` is written through. Which part of the subject is that?
+    fn written(&mut self, place: &Expr) {
+        let mut at = place;
+        let mut field = None;
+        loop {
+            at = match at {
+                Expr::Paren(p) => &p.expr,
+                Expr::Group(g) => &g.expr,
+                Expr::Reference(r) => &r.expr,
+                Expr::Unary(u) => &u.expr,
+                Expr::Try(t) => &t.expr,
+                Expr::Index(i) => &i.expr,
+                Expr::MethodCall(m) => &m.receiver,
+                Expr::Field(f) => {
+                    field = Some(member_name(&f.member));
+                    &f.base
+                }
+                Expr::Path(p) if p.path.is_ident(self.subject) => {
+                    match field {
+                        Some(field) => {
+                            self.fields.insert(field);
+                        }
+                        None => self.all = true,
+                    }
+                    return;
+                }
+                _ => return,
+            };
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_expr_reference(&mut self, r: &'ast syn::ExprReference) {
+        if r.mutability.is_some() {
+            self.written(&r.expr);
+        }
+        syn::visit::visit_expr_reference(self, r);
+    }
+
+    fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
+        self.written(&a.left);
+        syn::visit::visit_expr_assign(self, a);
+    }
+
+    fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
+        if matches!(
+            b.op,
+            BinOp::AddAssign(_)
+                | BinOp::SubAssign(_)
+                | BinOp::MulAssign(_)
+                | BinOp::DivAssign(_)
+                | BinOp::RemAssign(_)
+                | BinOp::BitXorAssign(_)
+                | BinOp::BitAndAssign(_)
+                | BinOp::BitOrAssign(_)
+                | BinOp::ShlAssign(_)
+                | BinOp::ShrAssign(_)
+        ) {
+            self.written(&b.left);
+        }
+        syn::visit::visit_expr_binary(self, b);
+    }
+
+    fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+        // A method on the subject itself is not judged here: whether
+        // `m.check()` writes is not something its name can say.
+        if !only_reads(m) && !is_subject(&m.receiver, self.subject) {
+            self.written(&m.receiver);
+        }
+        syn::visit::visit_expr_method_call(self, m);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+        match parser.parse2(mac.tokens.clone()) {
+            Ok(args) => {
+                // `write!(place, …)` writes through its first argument with no `&mut`.
+                let name = mac.path.segments.last().map(|s| s.ident.to_string());
+                if matches!(name.as_deref(), Some("write" | "writeln")) {
+                    if let Some(place) = args.first() {
+                        self.written(place);
+                    }
+                }
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+            }
+            // Not a list of expressions: the walk cannot read it at all.
+            Err(_) => {
+                let text = mac.tokens.to_string();
+                if text
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|word| word == self.subject)
+                {
+                    self.all = true;
+                }
+            }
+        }
+    }
+}
+
+/// Methods taken to only read what they are called on. Any other method
+/// called on a field of the subject may write it.
+fn only_reads(m: &syn::ExprMethodCall) -> bool {
+    match m.method.to_string().as_str() {
+        // `Option::take()` empties; `iter.take(n)` reads.
+        "take" => !m.args.is_empty(),
+        "clone" | "to_string" | "to_owned" | "into" | "to_vec" | "borrow" | "as_str" | "as_ref"
+        | "as_deref" | "as_bytes" | "as_slice" | "len" | "is_empty" | "is_some" | "is_none"
+        | "is_ok" | "is_err" | "is_some_and" | "is_none_or" | "contains" | "contains_key"
+        | "starts_with" | "ends_with" | "eq" | "ne" | "cmp" | "partial_cmp" | "hash" | "fmt"
+        | "iter" | "chars" | "bytes" | "lines" | "split" | "trim" | "trim_start" | "trim_end"
+        | "get" | "first" | "last" | "keys" | "values" | "to_lowercase" | "to_uppercase"
+        | "to_ascii_lowercase" | "to_ascii_uppercase" | "replace" | "parse" | "cloned"
+        | "copied" | "map" | "map_or" | "and_then" | "filter" | "ok_or" | "ok_or_else"
+        | "unwrap" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else" | "expect" | "any"
+        | "all" | "find" | "position" | "count" | "rev" | "skip" | "enumerate" | "zip"
+        | "collect" | "join" | "concat" => true,
+        _ => false,
+    }
+}
+
+/// The call an expression makes, through `?` and the wrappers `peel` knows.
+fn called(expr: &Expr) -> &Expr {
+    match peel(expr) {
+        Expr::Try(t) => peel(&t.expr),
+        expr => expr,
+    }
+}
+
+/// Add the findings that are not there yet. Going round a loop again finds the
+/// same thing again; one path reports it once.
+fn add_new(into: &mut CheckReport, more: CheckReport) {
+    for finding in more.findings {
+        if !into.findings.contains(&finding) {
+            into.findings.push(finding);
+        }
+    }
+    into.skipped.extend(more.skipped);
+}
+
+fn same_findings(a: &[Finding], b: &[Finding]) -> bool {
+    a.len() == b.len() && a.iter().all(|f| b.contains(f))
+}
+
+fn loop_name(label: &Option<syn::Label>) -> Option<String> {
+    label.as_ref().map(|l| l.name.ident.to_string())
+}
+
+fn jump_name(to: &Option<syn::Lifetime>) -> Option<String> {
+    to.as_ref().map(|l| l.ident.to_string())
 }
 
 struct Engine<'a> {
@@ -315,7 +525,7 @@ fn type_last_ident(ty: &Type) -> Option<String> {
 
 impl Engine<'_> {
     fn run(&self, def: &FnDef) -> Vec<Observation> {
-        self.exec_block(&def.block, ValueCtx::default(), def.name.clone())
+        self.exec_block(&def.block, ValueCtx::default(), def.name.clone(), true)
             .into_iter()
             .map(|p| Observation {
                 label: p.label,
@@ -325,11 +535,14 @@ impl Engine<'_> {
             .collect()
     }
 
-    fn exec_block(&self, block: &Block, ctx: ValueCtx, label: String) -> Vec<Path> {
-        self.exec_seq(&block.stmts, ctx, label)
+    /// `ends_fn`: this block's last line is the fn's value. Only then is a
+    /// trailing expression a return. The same line at the end of an `if` or a
+    /// loop body in the middle of the fn is just the last thing that block does.
+    fn exec_block(&self, block: &Block, ctx: ValueCtx, label: String, ends_fn: bool) -> Vec<Path> {
+        self.exec_seq(&block.stmts, ctx, label, ends_fn)
     }
 
-    fn exec_seq(&self, stmts: &[Stmt], ctx: ValueCtx, label: String) -> Vec<Path> {
+    fn exec_seq(&self, stmts: &[Stmt], ctx: ValueCtx, label: String, ends_fn: bool) -> Vec<Path> {
         let Some((head, tail)) = stmts.split_first() else {
             return vec![Path::at(ctx, label, false)];
         };
@@ -337,11 +550,11 @@ impl Engine<'_> {
             paths
                 .into_iter()
                 .flat_map(|p| {
-                    if p.done || tail.is_empty() {
+                    if p.done || p.jump.is_some() || tail.is_empty() {
                         vec![p]
                     } else {
                         let prior = p.rewrites;
-                        self.exec_seq(tail, p.ctx, p.label)
+                        self.exec_seq(tail, p.ctx, p.label, ends_fn)
                             .into_iter()
                             .map(|mut kid| {
                                 let mut rewrites = prior.clone();
@@ -357,42 +570,55 @@ impl Engine<'_> {
 
         match head {
             Stmt::Expr(expr, semi) => {
-                let as_return = tail.is_empty() && semi.is_none();
+                let as_return = ends_fn && tail.is_empty() && semi.is_none();
                 continue_with(self.exec_expr(expr, ctx, label, as_return))
             }
-            Stmt::Local(local) => {
-                let p = self.exec_local(local, ctx, label);
-                continue_with(vec![p])
+            Stmt::Local(local) => continue_with(self.exec_local(local, ctx, label)),
+            // A macro in statement position is code the walk may not be able to read.
+            Stmt::Macro(m) => {
+                let mut scan = Scan::of(self.subject);
+                scan.visit_macro(&m.mac);
+                continue_with(vec![Path::at(self.forget(ctx, &scan), label, false)])
             }
             _ => continue_with(vec![Path::at(ctx, label, false)]),
         }
     }
 
-    fn exec_local(&self, local: &syn::Local, ctx: ValueCtx, label: String) -> Path {
+    fn exec_local(&self, local: &syn::Local, ctx: ValueCtx, label: String) -> Vec<Path> {
         let Some(init) = &local.init else {
-            return Path::at(ctx, label, false);
+            return vec![Path::at(ctx, label, false)];
         };
-        let Pat::Ident(id) = &local.pat else {
-            return Path::at(ctx, label, false);
+        let pat = match &local.pat {
+            Pat::Type(typed) => &*typed.pat,
+            pat => pat,
         };
-        if id.ident != self.subject {
-            return Path::at(ctx, label, false);
-        }
-        let mut p = self
-            .apply_value(&init.expr, ctx)
+        let paths = if matches!(pat, Pat::Ident(id) if id.ident == self.subject) {
+            // The subject itself is bound: every path the right-hand side takes.
+            self.apply_value(&init.expr, ctx)
+        } else {
+            // Something else is bound, but getting it may write the subject.
+            match self.try_follow(called(&init.expr), ctx.clone()) {
+                Some(paths) => paths,
+                None => vec![Path::at(self.unread(&init.expr, ctx), String::new(), false)],
+            }
+        };
+        paths
             .into_iter()
-            .next()
-            .expect("apply_value yields a path");
-        p.label = label;
-        p.done = false;
-        p
+            .map(|mut p| {
+                p.label = label.clone();
+                p.done = false;
+                p
+            })
+            .collect()
     }
 
     fn exec_if(&self, i: &syn::ExprIf, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
+        // The test itself may write (`if let Some(n) = m.name.take()`).
+        let ctx = self.unread(&i.cond, ctx);
         let (thens, elses) = self.cond_paths(&i.cond, ctx, &label);
         let mut then_ps: Vec<Path> = thens
             .into_iter()
-            .flat_map(|(c, l)| self.exec_block(&i.then_branch, c, l))
+            .flat_map(|(c, l)| self.exec_block(&i.then_branch, c, l, as_return))
             .collect();
         let mut else_ps: Vec<Path> = match &i.else_branch {
             Some((_, e)) => elses
@@ -415,8 +641,34 @@ impl Engine<'_> {
     fn exec_expr(&self, expr: &Expr, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
         match expr {
             Expr::If(i) => self.exec_if(i, ctx, label, as_return),
+            Expr::While(w) => self.exec_loop(
+                Trips::While(&w.cond),
+                &w.body,
+                loop_name(&w.label),
+                (ctx, label),
+                as_return,
+            ),
+            Expr::ForLoop(f) => self.exec_loop(
+                Trips::Maybe,
+                &f.body,
+                loop_name(&f.label),
+                (self.unread(&f.expr, ctx), label),
+                as_return,
+            ),
+            Expr::Match(m) => self.exec_match(m, ctx, label, as_return),
+            Expr::Loop(l) => {
+                self.exec_loop(Trips::Always, &l.body, loop_name(&l.label), (ctx, label), as_return)
+            }
+            Expr::Break(b) => vec![Path {
+                jump: Some(Jump::Break(jump_name(&b.label))),
+                ..Path::at(ctx, label, false)
+            }],
+            Expr::Continue(c) => vec![Path {
+                jump: Some(Jump::Continue(jump_name(&c.label))),
+                ..Path::at(ctx, label, false)
+            }],
             Expr::Block(b) => {
-                let mut ps = self.exec_block(&b.block, ctx, label);
+                let mut ps = self.exec_block(&b.block, ctx, label, as_return);
                 if as_return {
                     for p in &mut ps {
                         p.done = true;
@@ -458,6 +710,139 @@ impl Engine<'_> {
         }
     }
 
+    /// A `match` in statement position: an `if` with more arms. Each arm is a
+    /// path. A string pattern on a field narrows the photo as a test does, and
+    /// what it takes is gone for the arms below — unless a guard lets the arm
+    /// decline. A pattern the walk cannot read may match or not.
+    fn exec_match(
+        &self,
+        m: &syn::ExprMatch,
+        ctx: ValueCtx,
+        label: String,
+        as_return: bool,
+    ) -> Vec<Path> {
+        let ctx = self.unread(&m.expr, ctx);
+        let field = resolve_field(&m.expr, Some(self.subject), &BTreeMap::new())
+            .filter(|f| self.has_field(f));
+        // What no arm above has taken. `None`: nothing is left to match.
+        let mut left = Some(ctx);
+        let mut out = Vec::new();
+        for (i, arm) in m.arms.iter().enumerate() {
+            let Some(open) = left.clone() else { break };
+            let enters = match (&field, pat_str_lits(&arm.pat)) {
+                (Some(field), Some(lits)) => {
+                    let (hit, miss) = narrow(open, field, &lits);
+                    if arm.guard.is_none() {
+                        left = miss;
+                    }
+                    hit
+                }
+                _ => {
+                    if arm.guard.is_none() && matches!(arm.pat, Pat::Wild(_) | Pat::Ident(_)) {
+                        left = None;
+                    }
+                    Some(open)
+                }
+            };
+            let Some(mut ctx) = enters else { continue };
+            if let Some((_, guard)) = &arm.guard {
+                ctx = self.unread(guard, ctx);
+            }
+            out.extend(self.exec_expr(&arm.body, ctx, format!("{label}.arm{i}"), as_return));
+        }
+        out
+    }
+
+    /// Path split, for a loop. A trip round the body is one more path, with
+    /// the same standing as a branch of an `if`: nothing is unioned. The photos
+    /// at the top of the loop are collected until a trip brings back one that
+    /// was already there — then every way of leaving has been seen.
+    ///
+    /// A path leaves by the test failing, by `break`, or by `return`. `loop`
+    /// has no test, so it has no path that skips the body.
+    fn exec_loop(
+        &self,
+        trips: Trips<'_>,
+        body: &Block,
+        name: Option<String>,
+        (ctx, label): (ValueCtx, String),
+        ends_fn: bool,
+    ) -> Vec<Path> {
+        let inside = format!("{label}.loop");
+        let mut seen: Vec<(ValueCtx, Vec<Finding>)> = Vec::new();
+        let mut tops = vec![Path::at(ctx, label, false)];
+        let mut out = Vec::new();
+
+        while let Some(top) = tops.pop() {
+            // A photo is new if it was not here before — or if it was, but this
+            // way round found something the other did not.
+            if seen
+                .iter()
+                .any(|(photo, found)| *photo == top.ctx && same_findings(found, &top.rewrites.findings))
+            {
+                continue;
+            }
+            if seen.len() == LOOP_PHOTOS {
+                // Still new photos, and no end in sight. What the rest of the
+                // loop writes is not known; forget, and keep what was found.
+                let mut rewrites = top.rewrites;
+                for unrun in tops.drain(..) {
+                    add_new(&mut rewrites, unrun.rewrites);
+                }
+                out.push(Path {
+                    rewrites,
+                    ..Path::at(self.forget_all(top.ctx), inside.clone(), false)
+                });
+                break;
+            }
+            seen.push((top.ctx.clone(), top.rewrites.findings.clone()));
+
+            let (stay, leave) = match trips {
+                Trips::While(cond) => {
+                    self.cond_paths(cond, self.unread(cond, top.ctx.clone()), &top.label)
+                }
+                Trips::Maybe => (
+                    vec![(top.ctx.clone(), String::new())],
+                    vec![(top.ctx.clone(), String::new())],
+                ),
+                Trips::Always => (vec![(top.ctx.clone(), String::new())], vec![]),
+            };
+            for (ctx, _) in leave {
+                out.push(Path {
+                    rewrites: top.rewrites.clone(),
+                    ..Path::at(ctx, top.label.clone(), false)
+                });
+            }
+            for (ctx, _) in stay {
+                for mut p in self.exec_seq(&body.stmts, ctx, inside.clone(), false) {
+                    let mut rewrites = top.rewrites.clone();
+                    add_new(&mut rewrites, std::mem::take(&mut p.rewrites));
+                    p.rewrites = rewrites;
+                    match p.jump.take() {
+                        Some(jump) if !jump.is_for(&name) => {
+                            // It names a loop further out. Carry it there.
+                            p.jump = Some(jump);
+                            out.push(p);
+                        }
+                        Some(Jump::Break(_)) => out.push(p),
+                        None if p.done => out.push(p),
+                        Some(Jump::Continue(_)) | None => {
+                            p.label = inside.clone();
+                            tops.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        if ends_fn {
+            for p in out.iter_mut().filter(|p| p.jump.is_none()) {
+                p.done = true;
+            }
+        }
+        out
+    }
+
     fn exec_assign(&self, a: &syn::ExprAssign, ctx: ValueCtx, label: String) -> Vec<Path> {
         if let Expr::Field(f) = &*a.left {
             if is_subject(&f.base, self.subject) {
@@ -469,11 +854,12 @@ impl Engine<'_> {
                         .map(|(pre, write)| {
                             let rewrites =
                                 eval_rewrites(self.schema, &pre, &name, &write, Some(&label));
+                            // The right-hand side may write too (`m.a = m.b.take()`).
+                            // That lands first; then this write does.
+                            let after = self.unread(&a.right, pre).put(&name, write);
                             Path {
-                                ctx: pre.put(&name, write),
-                                label: label.clone(),
-                                done: false,
                                 rewrites,
+                                ..Path::at(after, label.clone(), false)
                             }
                         })
                         .collect();
@@ -491,13 +877,17 @@ impl Engine<'_> {
                 })
                 .collect();
         }
-        vec![Path::at(ctx, label, false)]
+        // Some other place: a member deeper than a field, an index, or not the
+        // subject at all. The walk does not model it, so it does not keep it.
+        let mut scan = Scan::of(self.subject);
+        scan.visit_expr_assign(a);
+        vec![Path::at(self.forget(ctx, &scan), label, false)]
     }
 
-    fn apply_value(&self, expr: &Expr, ctx: ValueCtx) -> Vec<Path> {
-        let expr = peel(expr);
+    fn apply_value(&self, whole: &Expr, ctx: ValueCtx) -> Vec<Path> {
+        let expr = called(whole);
         if is_default(expr) {
-            return vec![Path::at(self.unknown_all(ctx), String::new(), false)];
+            return vec![Path::at(self.forget_all(ctx), String::new(), false)];
         }
         if let Expr::Struct(s) = expr {
             return vec![Path::at(self.apply_struct(s, ctx), String::new(), false)];
@@ -511,7 +901,7 @@ impl Engine<'_> {
                 })
                 .collect();
         }
-        vec![Path::at(ctx, String::new(), false)]
+        vec![Path::at(self.unread(whole, ctx), String::new(), false)]
     }
 
     /// A write is Observe of the RHS at this field (slot follow).
@@ -542,7 +932,7 @@ impl Engine<'_> {
             subject: &def.subject,
             depth: self.depth + 1,
         };
-        Some(inner.exec_block(&def.block, ctx, def.name.clone()))
+        Some(inner.exec_block(&def.block, ctx, def.name.clone(), true))
     }
 
     fn cond_paths(&self, cond: &Expr, ctx: ValueCtx, label: &str) -> CondSplit {
@@ -585,11 +975,30 @@ impl Engine<'_> {
         ctx
     }
 
-    fn unknown_all(&self, ctx: ValueCtx) -> ValueCtx {
+    /// Nothing is known of any field: not its value, not whether it is there.
+    fn forget_all(&self, ctx: ValueCtx) -> ValueCtx {
         self.schema
             .fields
             .iter()
-            .fold(ctx, |c, f| c.unknown(&f.name))
+            .fold(ctx, |c, f| c.forget(&f.name))
+    }
+
+    /// What the walk cannot read, it forgets. `expr` is something the walk
+    /// does not follow; whatever it could write of the subject is no longer
+    /// known afterwards. Skipping it would keep a photo of a value that may be
+    /// gone.
+    fn unread(&self, expr: &Expr, ctx: ValueCtx) -> ValueCtx {
+        let mut scan = Scan::of(self.subject);
+        scan.visit_expr(expr);
+        self.forget(ctx, &scan)
+    }
+
+    fn forget(&self, ctx: ValueCtx, scan: &Scan<'_>) -> ValueCtx {
+        self.schema
+            .fields
+            .iter()
+            .filter(|f| scan.all || scan.fields.contains(&f.name))
+            .fold(ctx, |c, f| c.forget(&f.name))
     }
 
     fn has_field(&self, name: &str) -> bool {
@@ -624,14 +1033,19 @@ impl Slot<'_> {
             .observe(body, ctx);
         }
         if let Some(inner) = unwrap_ctor(expr) {
-            return self.observe(inner, ctx);
+            // Wrapped in `Some`, it is there — whatever it is.
+            return self
+                .observe(inner, ctx)
+                .into_iter()
+                .map(|(c, fact)| (c, there(fact)))
+                .collect();
         }
         match expr {
             Expr::Match(m) => self.observe_match(m, ctx),
             Expr::If(i) => self.observe_if(i, ctx),
             Expr::Return(r) => match &r.expr {
                 Some(e) => self.observe(e, ctx),
-                None => vec![(ctx, Fact::Unknown)],
+                None => vec![(ctx, Fact::Unobserved)],
             },
             Expr::Block(b) => self.observe_block(&b.block, ctx),
             _ => {
@@ -663,7 +1077,7 @@ impl Slot<'_> {
             return out;
         }
         match stmts {
-            [] => vec![(ctx, Fact::Unknown)],
+            [] => vec![(ctx, Fact::Unobserved)],
             [only] => self.observe_stmt(only, ctx),
             [Stmt::Local(_), tail @ ..] => self.observe_stmts(tail, ctx),
             [head, ..] => self.observe_stmt(head, ctx),
@@ -673,7 +1087,7 @@ impl Slot<'_> {
     fn observe_stmt(&self, stmt: &Stmt, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
         match stmt {
             Stmt::Expr(e, _) => self.observe(e, ctx),
-            _ => vec![(ctx, Fact::Unknown)],
+            _ => vec![(ctx, Fact::Unobserved)],
         }
     }
 
@@ -691,7 +1105,7 @@ impl Slot<'_> {
             }
             None => {
                 for (c, _) in elses {
-                    out.push((c, Fact::Unknown));
+                    out.push((c, Fact::Unobserved));
                 }
             }
         }
@@ -710,7 +1124,7 @@ impl Slot<'_> {
         let mut out = Vec::new();
         for arm in &m.arms {
             if pat_is_multiple(&arm.pat) {
-                out.push((ctx.clone(), Fact::Unknown));
+                out.push((ctx.clone(), Fact::Unobserved));
                 continue;
             }
             if let Some(lits) = pat_str_lits(&arm.pat) {
@@ -739,10 +1153,10 @@ impl Slot<'_> {
                 );
                 continue;
             }
-            out.push((ctx.clone(), Fact::Unknown));
+            out.push((ctx.clone(), Fact::Unobserved));
         }
         if out.is_empty() {
-            out.push((ctx, Fact::Unknown));
+            out.push((ctx, Fact::Unobserved));
         }
         out
     }
@@ -882,7 +1296,15 @@ fn pat_ident(pat: &Pat) -> Option<String> {
 fn fact_of_ctx(ctx: &ValueCtx, field: &str) -> Fact {
     match ctx.values.get(field) {
         Some(val) => abs_fact(val.clone()),
-        None => Fact::Unknown,
+        None => Fact::Unobserved,
+    }
+}
+
+/// A value that is known to be there, even when the walk could not read it.
+fn there(fact: Fact) -> Fact {
+    match fact {
+        Fact::Unobserved => Fact::Unknown,
+        fact => fact,
     }
 }
 
@@ -913,28 +1335,69 @@ fn cond_fields_known(cond: &Cond, schema: &Schema) -> bool {
     }
 }
 
+/// A test **narrows** the photo; it does not overwrite it. Each branch sees
+/// what was already known *and* what the test adds: `(when it holds, when it
+/// does not)`. Where the two cannot both be true, that branch cannot run, and
+/// there is no path for it.
+fn narrow(ctx: ValueCtx, field: &str, lits: &[String]) -> (Option<ValueCtx>, Option<ValueCtx>) {
+    // The field as one of `values`: no value left is no path at all.
+    let holding = |ctx: ValueCtx, mut values: Vec<String>| match values.len() {
+        0 => None,
+        1 => Some(ctx.lit(field, values.remove(0))),
+        _ => Some(ctx.one_of(field, values)),
+    };
+    let without = |ctx: ValueCtx| lits.iter().fold(ctx, |c, l| c.exclude(field, l));
+    match ctx.values.get(field).cloned() {
+        // The photo already answers the test: one branch runs.
+        Some(AbsVal::Known(atom)) if lits.iter().any(|l| atom.is_str(l)) => (Some(ctx), None),
+        Some(AbsVal::Known(_) | AbsVal::Absent) => (None, Some(ctx)),
+        // Each path of the photo goes to the side it belongs on.
+        Some(AbsVal::OneOf(set)) => {
+            let (hit, miss) = set.into_iter().partition(|v| lits.contains(v));
+            (holding(ctx.clone(), hit), holding(ctx, miss))
+        }
+        // Nobody wrote it: the test is all that is known — less what an
+        // earlier `else` on this path already ruled out.
+        None => {
+            let ruled_out = ctx.excluded.get(field);
+            let open = lits
+                .iter()
+                .filter(|l| !ruled_out.is_some_and(|x| x.contains(*l)))
+                .cloned()
+                .collect();
+            (holding(ctx.clone(), open), Some(without(ctx)))
+        }
+        // Unknown, or not a scalar: the walk cannot compare it.
+        Some(_) => (holding(ctx.clone(), lits.to_vec()), Some(without(ctx))),
+    }
+}
+
 fn split_cond(cond: &Cond, ctx: ValueCtx, label: &str) -> CondSplit {
     match cond {
-        Cond::Eq { field, lit } => (
-            vec![(
-                ctx.clone().lit(field, lit.clone()),
-                format!("{label}.then[{field}=={lit}]"),
-            )],
-            vec![(
-                ctx.exclude(field, lit),
-                format!("{label}.else[{field}=={lit}]"),
-            )],
-        ),
-        Cond::In { field, lits } => (
-            vec![(
-                ctx.clone().one_of(field, lits.clone()),
-                format!("{label}.then[{field} in {lits:?}]"),
-            )],
-            vec![(
-                lits.iter().fold(ctx, |c, l| c.exclude(field, l)),
-                format!("{label}.else[{field} in {lits:?}]"),
-            )],
-        ),
+        Cond::Eq { field, lit } => {
+            let (then, other) = narrow(ctx, field, std::slice::from_ref(lit));
+            (
+                then.map(|c| (c, format!("{label}.then[{field}=={lit}]")))
+                    .into_iter()
+                    .collect(),
+                other
+                    .map(|c| (c, format!("{label}.else[{field}=={lit}]")))
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        Cond::In { field, lits } => {
+            let (then, other) = narrow(ctx, field, lits);
+            (
+                then.map(|c| (c, format!("{label}.then[{field} in {lits:?}]")))
+                    .into_iter()
+                    .collect(),
+                other
+                    .map(|c| (c, format!("{label}.else[{field} in {lits:?}]")))
+                    .into_iter()
+                    .collect(),
+            )
+        }
         Cond::And(left, right) => {
             let (l_then, l_else) = split_cond(left, ctx, label);
             let mut thens = Vec::new();
@@ -1206,14 +1669,16 @@ fn fact_of(expr: &Expr) -> Fact {
                 Some("Some") | Some("Single") | Some("Multiple")
             ) =>
         {
-            c.args.first().map(fact_of).unwrap_or(Fact::Unknown)
+            there(c.args.first().map(fact_of).unwrap_or(Fact::Unknown))
         }
         Expr::Call(c) if is_string_new(&c.func) && c.args.is_empty() => Fact::Lit(String::new()),
         Expr::Macro(m) if m.mac.path.is_ident("format") => fact_of_format(&m.mac),
         Expr::Macro(m) if m.mac.path.is_ident("vec") => fact_of_vec_mac(&m.mac),
         Expr::Array(a) => Fact::Array(a.elems.iter().map(fact_of).collect()),
         Expr::Struct(s) => fact_of_struct(s),
-        _ => Fact::Unknown,
+        // Not read. It may be `None` as well as any value, so it gets no label:
+        // `Unknown` would say it is there.
+        _ => Fact::Unobserved,
     }
 }
 
