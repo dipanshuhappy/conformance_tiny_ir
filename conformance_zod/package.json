@@ -1,0 +1,9 @@
+{
+  "name": "conformance-zod",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "scripts": { "test": "node test.mjs" },
+  "dependencies": { "zod": "^4.0.0" }
+}
