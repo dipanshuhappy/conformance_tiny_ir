@@ -1,6 +1,7 @@
 //! Stdlib invariants — not new primitives.
 
-use crate::ir::{Form, Invariant, Predicate, Refine, Rewrite, Schema};
+use crate::absval::{fail, pass, undecidable, AbsVal, Atom};
+use crate::ir::{Form, Invariant, Kind, Predicate, Range, Refine, Rewrite, Schema};
 
 pub fn one_of(values: &[&str]) -> Invariant {
     Invariant::OneOf(values.iter().map(|s| (*s).to_string()).collect())
@@ -48,7 +49,127 @@ pub fn refine_score(
     )))
 }
 
-/// `Refine a` when lift / the caller names `a` (`refine_on::<i32>(|n| …)`).
+/// `refine_score` when the caller names `a` — a host handed the whole value.
+pub fn refine_score_on<A: crate::absval::PhotoArg + ?Sized>(
+    check: impl Fn(&A) -> crate::absval::Score + Send + Sync + 'static,
+) -> Refine<A> {
+    Refine::pack(Invariant::Refine(crate::ir::RefineFn::from_score::<A::Photo>(
+        check,
+    )))
+}
+
+/// Exactly one scalar, of this kind. A data word, like `matches`: it is written
+/// as data and built into a refine.
+pub fn is(kind: Kind) -> Invariant {
+    // The largest whole number a JS number holds exactly: 2^53 - 1.
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    refine_score_on::<Atom>(move |atom| {
+        let holds = match (kind, atom) {
+            (Kind::String, Atom::Str(_))
+            | (Kind::Number, Atom::Num(_))
+            | (Kind::Boolean, Atom::Bool(_))
+            | (Kind::Null, Atom::Null) => true,
+            (Kind::Integer, Atom::Num(n)) => n.fract() == 0.0 && n.abs() <= MAX_SAFE,
+            _ => false,
+        };
+        match holds {
+            true => pass(),
+            false => fail(format!("= {atom:?}, not {kind:?}")),
+        }
+    })
+    .into()
+}
+
+/// Exactly one scalar, equal to one of these. `one_of` for values that are not
+/// all strings.
+pub fn one_of_atoms(values: Vec<Atom>) -> Invariant {
+    refine_score_on::<Atom>(move |atom| match values.contains(atom) {
+        true => pass(),
+        false => fail(format!("= {atom:?} not in {values:?}")),
+    })
+    .into()
+}
+
+/// One number, inside these bounds.
+pub fn range(bounds: Range) -> Invariant {
+    refine_score_on::<Atom>(move |atom| {
+        let Atom::Num(n) = atom else {
+            return fail(format!("= {atom:?}, not a number"));
+        };
+        let outside = bounds.gt.is_some_and(|x| *n <= x)
+            || bounds.ge.is_some_and(|x| *n < x)
+            || bounds.lt.is_some_and(|x| *n >= x)
+            || bounds.le.is_some_and(|x| *n > x);
+        match outside {
+            true => fail(format!("= {n}, not {bounds}")),
+            false => pass(),
+        }
+    })
+    .into()
+}
+
+/// `multiple_of` was asked for a step it cannot hold to.
+#[derive(Debug, thiserror::Error)]
+#[error("multipleOf({0}) is not a whole, non-zero step")]
+pub struct BadStep(pub f64);
+
+/// One number that is a whole number of `step`s. Only for a whole step: with
+/// 0.1, "is 0.3 three steps" has no exact answer in floating point, and this
+/// rule does not guess.
+pub fn multiple_of(step: f64) -> Result<Invariant, BadStep> {
+    if step == 0.0 || step.fract() != 0.0 || !step.is_finite() {
+        return Err(BadStep(step));
+    }
+    Ok(refine_score_on::<Atom>(move |atom| match atom {
+        Atom::Num(n) if n.fract() == 0.0 && n % step == 0.0 => pass(),
+        Atom::Num(n) => fail(format!("= {n}, not a multiple of {step}")),
+        other => fail(format!("= {other:?}, not a number")),
+    })
+    .into())
+}
+
+/// The length of a string, in code points, or of a list, in items.
+pub fn length(min: Option<usize>, max: Option<usize>) -> Invariant {
+    Invariant::Refine(crate::ir::RefineFn::on_label(move |val| {
+        // How long a list is does not depend on what its items are.
+        let n = match val {
+            AbsVal::Known(Atom::Str(s)) => s.chars().count(),
+            AbsVal::Array(items) => items.len(),
+            AbsVal::Known(other) => return fail(format!("= {other:?}, which has no length")),
+            AbsVal::Record(_) | AbsVal::Whole(_) => return fail("is a record, which has no length"),
+            AbsVal::Absent => return fail("is absent"),
+            AbsVal::Unknown => return undecidable("value Unknown"),
+            AbsVal::OneOf(_) => return undecidable("OneOf, not a single value"),
+        };
+        if min.is_some_and(|m| n < m) {
+            fail(format!("has length {n}, under {}", min.unwrap_or(0)))
+        } else if max.is_some_and(|m| n > m) {
+            fail(format!("has length {n}, over {}", max.unwrap_or(0)))
+        } else {
+            pass()
+        }
+    }))
+}
+
+/// A list, and `rule` on every item of it.
+pub fn each(rule: impl Into<Invariant>) -> Invariant {
+    each_from(0, rule)
+}
+
+/// A list, and `rule` on every item from place `from` on.
+pub fn each_from(from: usize, rule: impl Into<Invariant>) -> Invariant {
+    Invariant::Each {
+        from,
+        rule: Box::new(rule.into()),
+    }
+}
+
+/// A list, and `rule` on the item at place `at` (from 0).
+pub fn item(at: usize, rule: impl Into<Invariant>) -> Invariant {
+    Invariant::Item(at, Box::new(rule.into()))
+}
+
+/// `Refine a` when lift / the caller names `a` (`refine_on::<f64>(|n| …)`).
 pub fn refine_on<A: crate::absval::PhotoArg + ?Sized>(
     check: impl Fn(&A) -> bool + Send + Sync + 'static,
 ) -> Refine<A> {

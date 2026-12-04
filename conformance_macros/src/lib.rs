@@ -170,6 +170,7 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
                     name: #schema_name.into(),
                     width: None,
                     fields: vec![#(#field_tokens),*],
+                    rest: None,
                     rewrites: vec![#(#rewrite_tokens),*],
                 }
             }
@@ -528,6 +529,7 @@ fn schema_from_fields(name: &str, fields: &FieldsNamed) -> syn::Result<Schema> {
         name: name.into(),
         width: None,
         fields: out,
+        rest: None,
         rewrites,
     })
 }
@@ -1256,10 +1258,26 @@ fn quote_inv(inv: &Invariant) -> proc_macro2::TokenStream {
         Invariant::Nested(_) => quote! {
             ::core::compile_error!("nested schema cannot be quoted from expand IR — lift walks it at the Schema")
         },
+        Invariant::Each { from, rule } => {
+            let rule = quote_inv(rule);
+            quote! { ::conformance_lang::each_from(#from, #rule) }
+        }
+        Invariant::One(xs) => {
+            let inner = xs.iter().map(quote_inv);
+            quote! { ::conformance_lang::Invariant::One(vec![#(#inner),*]) }
+        }
+        Invariant::Use(_) => quote! {
+            ::core::compile_error!("a named rule cannot be quoted from expand IR")
+        },
+        Invariant::Item(at, rule) => {
+            let rule = quote_inv(rule);
+            quote! { ::conformance_lang::item(#at, #rule) }
+        }
         Invariant::Shape(form) => {
             let form = match form {
                 Form::Scalar => quote! { Scalar },
                 Form::Array => quote! { Array },
+                Form::Record => quote! { Record },
             };
             quote! { ::conformance_lang::shape(::conformance_lang::Form::#form) }
         }

@@ -63,7 +63,7 @@ test('a name the host never promised is a build error', () => {
 
 test('a photo in the old flat shape throws instead of reading as unobserved', () => {
   const c = new Conformance(AUTH, ['eci'])
-  assert.throws(() => c.eval(JSON.stringify({ eci: '7' }), { eci }), /expected only `values` and `unknown`/)
+  assert.throws(() => c.eval(JSON.stringify({ eci: '7' }), { eci }), /expected only `values` or `value`, and `unknown`/)
 })
 
 // ---- reentrancy
@@ -114,8 +114,8 @@ test('a record with a key literally named "unknown" is still a record', () => {
   const c = new Conformance(R, [])
   const r = c.eval(photo({ r: { unknown: 'yes' } }))
   assert.deepEqual(r.findings, [], 'defined on a Record passes; it was not read as Unknown')
-  // the old in-tree marker is no longer a marker — and a boolean is not a photo value
-  assert.throws(() => c.eval(photo({ r: { unknown: true } })), /not a photo value/)
+  // the old in-tree marker is no longer a marker: `true` is just a boolean
+  assert.deepEqual(c.eval(photo({ r: { unknown: true } })).findings, [])
 })
 
 test('a nested unknown path creates its parent record', () => {
@@ -134,6 +134,100 @@ test('a nested unknown path creates its parent record', () => {
 test('a path listed as both a value and unknown throws', () => {
   const c = new Conformance(AUTH, ['eci'])
   assert.throws(() => c.eval(photo({ eci: '05' }, ['eci']), { eci }), /both as a value and as unknown/)
+})
+
+// ---- real values: a scalar has a kind
+
+const whole = (value, unknown) => JSON.stringify(unknown ? { value, unknown } : { value })
+
+test('a number is a value, and is not the string that spells it', () => {
+  const s = JSON.stringify({ name: 'Msg', fields: [field('max', [{ oneOf: ['5'] }])] })
+  const c = new Conformance(s, [])
+  assert.equal(c.eval(photo({ max: '5' })).ok, true)
+  const r = c.eval(photo({ max: 5 }))
+  assert.deepEqual(kinds(r), ['fail'])
+  assert.match(r.findings[0].message, /= 5 not in/)
+})
+
+test('a string refine handed a number fails it without calling the host', () => {
+  const c = new Conformance(AUTH, ['eci'])
+  let called = false
+  const r = c.eval(photo({ eci: 5 }), { eci: () => (called = true) })
+  assert.deepEqual(kinds(r), ['fail'])
+  assert.match(r.findings[0].message, /not a string/)
+  assert.equal(called, false)
+})
+
+// ---- the whole value: nothing is unobserved
+
+// A message `{ name, max }`: the name must fit in `max`. One rule, two members.
+const MSG = JSON.stringify({ name: 'Doc', fields: [field('msg', [{ refine: 'fits' }])] })
+const fits = (m) => typeof m.name === 'string' && typeof m.max === 'number' && m.name.length <= m.max
+
+test('a value refine is handed the whole Known value, each kind as itself', () => {
+  const c = new Conformance(MSG, [], ['fits'])
+  let got
+  const spy = (m) => { got = m; return true }
+  const msg = { name: 'Ada', max: 2.5, ok: true, note: null, tags: ['a', 1], at: { x: 0 } }
+  assert.deepEqual(c.eval(whole({ msg }), { fits: spy }).findings, [])
+  assert.deepEqual(got, msg)
+})
+
+test('a value refine fails a Known-illegal whole value', () => {
+  const c = new Conformance(MSG, [], ['fits'])
+  assert.deepEqual(c.eval(whole({ msg: { name: 'Ada', max: 3 } }), { fits }).findings, [])
+  const r = c.eval(whole({ msg: { name: 'Ada', max: 2 } }), { fits })
+  assert.deepEqual(kinds(r), ['fail'])
+  assert.match(r.findings[0].message, /"name": "Ada"/)
+})
+
+test('a value refine never fails an observation: part of the record may be unseen', () => {
+  const c = new Conformance(MSG, [], ['fits'])
+  let called = false
+  // the same members that fail as a whole value, handed over as an observation
+  const r = c.eval(photo({ msg: { name: 'Ada', max: 2 } }), { fits: () => (called = true) })
+  assert.deepEqual(kinds(r), ['undecidable'])
+  assert.match(r.findings[0].message, /not observed whole/)
+  assert.equal(called, false, 'the host is never shown a partial value')
+})
+
+test('a whole value with a part the host could not hand over is Undecidable', () => {
+  const c = new Conformance(MSG, [], ['fits'])
+  const r = c.eval(whole({ msg: { max: 2 } }, ['msg.name']), { fits })
+  assert.deepEqual(kinds(r), ['undecidable'])
+})
+
+test('in a whole value a missing key is Absent, and null is the value null', () => {
+  const s = JSON.stringify({ name: 'Msg', fields: [field('name', ['defined']), field('note', ['absent'])] })
+  const c = new Conformance(s, [])
+  // observed: `name` was not looked at; `note: null` says Absent
+  assert.deepEqual(kinds(c.eval(photo({ note: null }))), ['undecidable'])
+  // whole: `name` is not there; `note` is there, and is null
+  const r = c.eval(whole({ note: null }))
+  assert.deepEqual(r.findings.map((f) => [f.field, f.kind]), [['name', 'fail'], ['note', 'fail']])
+  assert.match(r.findings[0].message, /is absent/)
+  assert.match(r.findings[1].message, /is present/)
+})
+
+test('a missing member of a nested whole record is Absent too', () => {
+  const s = JSON.stringify({
+    name: 'Doc',
+    fields: [field('msg', [{ nested: { name: 'Msg', fields: [field('name', ['defined'])] } }])],
+  })
+  const c = new Conformance(s, [])
+  assert.deepEqual(kinds(c.eval(photo({ msg: {} }))), ['undecidable'])
+  const r = c.eval(whole({ msg: {} }))
+  assert.deepEqual(r.findings.map((f) => [f.field, f.kind]), [['msg.name', 'fail']])
+})
+
+test('a photo is an observation or a whole value, never both', () => {
+  const c = new Conformance(MSG, [], ['fits'])
+  assert.throws(() => c.eval(JSON.stringify({ values: {}, value: {} }), { fits }), /not both/)
+  assert.throws(() => c.eval(JSON.stringify({ value: 'Ada' }), { fits }), /`value` must be an object/)
+})
+
+test('a name promised as both kinds of refine is a build error', () => {
+  assert.throws(() => new Conformance(MSG, ['fits'], ['fits']), /promised twice/)
 })
 
 // ---- no host needed

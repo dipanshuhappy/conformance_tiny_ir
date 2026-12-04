@@ -34,6 +34,7 @@ fn reporting_schema() -> Schema {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![],
     }
 }
@@ -358,6 +359,7 @@ fn remap_schema() -> Schema {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![rewrite(
             "cancel",
             Predicate::And(vec![
@@ -544,6 +546,7 @@ fn auth_remap_schema() -> Schema {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![
             rewrite(
                 "authentication_method",
@@ -638,6 +641,7 @@ fn auth_codes_schema() -> Schema {
             invariants: vec![one_of(&["01", "02", "09"])],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     }
 }
@@ -695,10 +699,12 @@ fn nested_report_schema() -> Schema {
                     invariants: vec![one_of(&["01", "02"])],
                     wire: None,
                 }],
+                rest: None,
                 rewrites: vec![],
             }))],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     }
 }

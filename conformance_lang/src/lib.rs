@@ -12,19 +12,23 @@ mod observe;
 mod stdlib;
 mod unfold;
 
-pub use absval::{fail, pass, undecidable, AbsVal, ApplyErr, Photo, PhotoArg, Score};
+pub use absval::{
+    fail, pass, undecidable, AbsVal, ApplyErr, Atom, Photo, PhotoArg, Score, Value,
+};
 pub use check::{
     eval_rewrite, eval_rewrites, eval_schema, CheckReport, Finding, FindingKind, Skip,
 };
 pub use frontend::{BuildError, FieldData, InvData, Refines, RewriteData, SchemaData};
 pub use ir::{
-    Compose, Field, Form, Invariant, Locator, Predicate, Refine, RefineFn, Rewrite, Schema,
-    ValueCtx, WireMeta,
+    Compose, Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, RefineFn, Rewrite,
+    Rule, Schema, ValueCtx, WireMeta,
 };
 pub use observe::{observe, Fact, WireFragment};
 pub use stdlib::{
-    absent, all, at, defined, matches, nested, one_of, or_absent, pred_defined, pred_eq, pred_in,
-    pred_not, refine, refine_on, refine_score, rewrite, shape, unique, when, width,
+    absent, all, at, defined, each, each_from, is, item, length, matches, multiple_of, nested,
+    one_of,
+    one_of_atoms, or_absent, pred_defined, pred_eq, pred_in, range, BadStep,
+    pred_not, refine, refine_on, refine_score, refine_score_on, rewrite, shape, unique, when, width,
 };
 pub use unfold::{eval_crate, eval_tree, eval_unfold, eval_unfold_named, unfold, Observation};
 
@@ -48,5 +52,6 @@ pub fn msg_toy_schema() -> Schema {
             },
         ],
         rewrites: vec![],
+        rest: None,
     }
 }

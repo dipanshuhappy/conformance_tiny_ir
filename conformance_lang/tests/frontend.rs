@@ -32,6 +32,8 @@ fn msg_data() -> SchemaData {
                 }],
             ),
         ],
+        rest: None,
+        defs: Default::default(),
         rewrites: vec![],
     }
 }
@@ -46,6 +48,8 @@ fn eci_data() -> SchemaData {
         name: "Auth".into(),
         width: None,
         fields: vec![field("eci", vec![InvData::Refine("eci".into())])],
+        rest: None,
+        defs: Default::default(),
         rewrites: vec![],
     }
 }
@@ -111,6 +115,8 @@ fn unknown_refine_inside_a_rewrite_is_a_build_error_too() {
         name: "Auth".into(),
         width: None,
         fields: vec![field("cancel", vec![])],
+        rest: None,
+        defs: Default::default(),
         rewrites: vec![RewriteData {
             field: "cancel".into(),
             pred: pred_eq("message_version", "2.2"),
@@ -134,9 +140,13 @@ fn unknown_refine_inside_nested_is_a_build_error_too() {
                 name: "Report".into(),
                 width: None,
                 fields: vec![field("code", vec![InvData::Refine("uuid".into())])],
+                rest: None,
+                defs: Default::default(),
                 rewrites: vec![],
             })],
         )],
+        rest: None,
+        defs: Default::default(),
         rewrites: vec![],
     };
     let err = data
@@ -154,6 +164,8 @@ fn matches_is_data_and_stays_full_string() {
         name: "Auth".into(),
         width: None,
         fields: vec![field("eci", vec![InvData::Matches(r"\d{2}".into())])],
+        rest: None,
+        defs: Default::default(),
         rewrites: vec![],
     };
     let schema = data
@@ -171,6 +183,8 @@ fn bad_pattern_is_a_build_error_never_a_fail() {
         name: "Auth".into(),
         width: None,
         fields: vec![field("eci", vec![InvData::Matches("[".into())])],
+        rest: None,
+        defs: Default::default(),
         rewrites: vec![],
     };
     let err = data
@@ -210,6 +224,7 @@ fn a_refine_that_cannot_decide_is_undecidable_not_fail() {
             invariants: vec![inv],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     };
 
@@ -224,4 +239,131 @@ fn a_refine_that_cannot_decide_is_undecidable_not_fail() {
 
     reachable.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(eval_schema(&schema, &photo, None).ok());
+}
+
+// ---- data words
+
+fn built(json: &str) -> Result<conformance_lang::Schema, String> {
+    let data: SchemaData = serde_json::from_str(json).map_err(|e| format!("not SchemaData: {e}"))?;
+    data.build(&Refines::new()).map_err(|e| e.to_string())
+}
+
+fn user(rule: &str) -> String {
+    format!(r#"{{"name":"User","fields":[{{"name":"x","locator":{{"path":"x"}},"invariants":[{rule}]}}]}}"#)
+}
+
+fn answer(rule: &str, photo: conformance_lang::AbsVal) -> &'static str {
+    let schema = built(&user(rule)).unwrap();
+    let report = eval_schema(&schema, &ValueCtx::default().seen("x", photo), None);
+    if report.fails().next().is_some() {
+        "fail"
+    } else if report.findings.is_empty() {
+        "pass"
+    } else {
+        "cannot tell"
+    }
+}
+
+/// Each of these is written as data and needs no host: the frontend builds the
+/// refine, as it does for `matches`.
+#[test]
+fn data_words_are_written_as_json_and_built_here() {
+    use conformance_lang::AbsVal as V;
+    assert_eq!(answer(r#"{"is":"number"}"#, V::num(5.0)), "pass");
+    assert_eq!(answer(r#"{"is":"number"}"#, V::known("5")), "fail");
+    assert_eq!(answer(r#"{"is":"integer"}"#, V::num(5.5)), "fail");
+    assert_eq!(answer(r#"{"is":"null"}"#, V::Known(conformance_lang::Atom::Null)), "pass");
+    assert_eq!(answer(r#"{"in":[5,"a",true,null]}"#, V::bool(true)), "pass");
+    assert_eq!(answer(r#"{"in":[5,"a",true,null]}"#, V::known("5")), "fail");
+    assert_eq!(answer(r#"{"range":{"ge":18,"lt":100}}"#, V::num(18.0)), "pass");
+    assert_eq!(answer(r#"{"range":{"ge":18,"lt":100}}"#, V::num(100.0)), "fail");
+    assert_eq!(answer(r#"{"multipleOf":5}"#, V::num(15.0)), "pass");
+    assert_eq!(answer(r#"{"length":{"min":2}}"#, V::known("a")), "fail");
+    assert_eq!(answer(r#"{"length":{"max":2}}"#, V::known("ab")), "pass");
+    assert_eq!(answer(r#"{"each":{"is":"string"}}"#, V::Array(vec![V::known("a"), V::num(1.0)])), "fail");
+    assert_eq!(answer(r#"{"any":[{"is":"string"},{"is":"null"}]}"#, V::Known(conformance_lang::Atom::Null)), "pass");
+    assert_eq!(answer(r#"{"each":{"is":"string"}}"#, V::Unknown), "cannot tell");
+    let price = r#"{"all":[{"item":[0,{"is":"string"}]},{"item":[1,{"is":"number"}]}]}"#;
+    assert_eq!(answer(price, V::Array(vec![V::known("INR"), V::num(100.0)])), "pass");
+    assert_eq!(answer(price, V::Array(vec![V::num(100.0), V::known("INR")])), "fail");
+}
+
+/// `rest` is written on the schema, beside its fields.
+#[test]
+fn rest_is_written_on_the_schema() {
+    let strict = r#"{"name":"User","fields":[{"name":"name","locator":{"path":"name"},"invariants":[{"is":"string"}]}],"rest":["absent"]}"#;
+    let schema = built(strict).unwrap();
+    let whole = |members: &[(&str, conformance_lang::AbsVal)]| ValueCtx {
+        values: members.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        whole: true,
+        ..ValueCtx::default()
+    };
+    let ada = ("name", conformance_lang::AbsVal::known("Ada"));
+    assert!(eval_schema(&schema, &whole(std::slice::from_ref(&ada)), None).findings.is_empty());
+    let report = eval_schema(&schema, &whole(&[ada, ("age", conformance_lang::AbsVal::num(5.0))]), None);
+    assert_eq!(report.fails().map(|f| f.field.as_str()).collect::<Vec<_>>(), ["age"]);
+    // a schema written before `rest` existed still reads: no `rest` is "other names are free"
+    assert!(built(&user(r#"{"is":"string"}"#)).unwrap().rest.is_none());
+}
+
+/// A rule that cannot mean what it says is refused when the Schema is built —
+/// the same class as a bad pattern. It is never built into a rule that guesses.
+#[test]
+fn a_data_word_that_cannot_be_built_is_a_build_error() {
+    for (rule, why) in [
+        (r#"{"multipleOf":0.1}"#, "whole"),
+        (r#"{"multipleOf":0}"#, "whole"),
+        (r#"{"each":{"multipleOf":0.5}}"#, "whole"),
+        (r#"{"is":"date"}"#, "not SchemaData"),
+        (r#"{"length":{"min":"two"}}"#, "not SchemaData"),
+    ] {
+        let err = built(&user(rule)).expect_err(rule);
+        assert!(err.contains(why), "{rule}: {err}");
+    }
+}
+
+/// `defs` gives a rule a name; `use` is that rule, by name — also inside itself.
+#[test]
+fn a_rule_is_named_in_defs_and_used_by_name() {
+    let tree = r#"{
+      "name": "Doc",
+      "defs": { "Tree": [ {"shape":"record"},
+                          {"nested": {"name":"Tree","fields":[
+                             {"name":"v","locator":{"path":"v"},"invariants":[{"is":"number"}]},
+                             {"name":"kids","locator":{"path":"kids"},"invariants":[{"each":{"use":"Tree"}}]} ]}} ] },
+      "fields": [ {"name":"x","locator":{"path":"x"},"invariants":[{"use":"Tree"}]} ]
+    }"#;
+    let schema = built(tree).unwrap();
+    let tree_of = |json: &str| -> conformance_lang::AbsVal {
+        fn abs(v: serde_json::Value) -> conformance_lang::AbsVal {
+            use conformance_lang::AbsVal as V;
+            match v {
+                serde_json::Value::Number(n) => V::num(n.as_f64().unwrap()),
+                serde_json::Value::String(s) => V::known(s),
+                serde_json::Value::Array(xs) => V::Array(xs.into_iter().map(abs).collect()),
+                serde_json::Value::Object(m) => V::Whole(m.into_iter().map(|(k, v)| (k, abs(v))).collect()),
+                other => panic!("not in this test: {other}"),
+            }
+        }
+        abs(serde_json::from_str(json).unwrap())
+    };
+    let fails = |json: &str| eval_schema(&schema, &ValueCtx::default().seen("x", tree_of(json)), None).fails().count();
+    assert_eq!(fails(r#"{"v":1,"kids":[{"v":2,"kids":[]},{"v":3,"kids":[{"v":4,"kids":[]}]}]}"#), 0);
+    assert_eq!(fails(r#"{"v":1,"kids":[{"v":2,"kids":[{"v":"x","kids":[]}]}]}"#), 1);
+
+    // a name nobody defined is a build error, like a refine nobody supplied
+    let err = built(&user(r#"{"use":"Nope"}"#)).unwrap_err();
+    assert!(err.contains("no rule named `Nope`"), "{err}");
+}
+
+#[test]
+fn one_and_each_from_are_written_as_json() {
+    use conformance_lang::AbsVal as V;
+    let one = r#"{"one":[{"is":"string"},{"in":["a",5]}]}"#;
+    assert_eq!(answer(one, V::known("b")), "pass");
+    assert_eq!(answer(one, V::known("a")), "fail");
+    assert_eq!(answer(one, V::bool(true)), "fail");
+    let tail = r#"{"eachFrom":[1,{"is":"number"}]}"#;
+    assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::num(1.0)])), "pass");
+    assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::known("b")])), "fail");
 }

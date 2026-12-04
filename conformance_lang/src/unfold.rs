@@ -13,7 +13,7 @@ use syn::{
     Member, Pat, Stmt, Token, Type,
 };
 
-use crate::absval::AbsVal;
+use crate::absval::{AbsVal, Atom};
 use crate::ir::{Schema, ValueCtx};
 use crate::observe::Fact;
 use crate::{eval_rewrites, eval_schema, CheckReport, Skip};
@@ -881,25 +881,22 @@ fn pat_ident(pat: &Pat) -> Option<String> {
 
 fn fact_of_ctx(ctx: &ValueCtx, field: &str) -> Fact {
     match ctx.values.get(field) {
-        Some(AbsVal::Known(s)) => Fact::Lit(s.clone()),
-        Some(AbsVal::Absent) => Fact::Absent,
-        Some(AbsVal::OneOf(vs)) => Fact::OneOf(vs.iter().cloned().collect()),
-        Some(AbsVal::Array(xs)) => Fact::Array(xs.iter().cloned().map(abs_fact).collect()),
-        Some(AbsVal::Record(m)) => {
-            Fact::Record(m.iter().map(|(k, v)| (k.clone(), abs_fact(v.clone()))).collect())
-        }
-        Some(AbsVal::Unknown) | None => Fact::Unknown,
+        Some(val) => abs_fact(val.clone()),
+        None => Fact::Unknown,
     }
 }
 
 fn abs_fact(val: AbsVal) -> Fact {
     match val {
-        AbsVal::Known(s) => Fact::Lit(s),
+        AbsVal::Known(Atom::Str(s)) => Fact::Lit(s),
+        // A `Fact` is what Unfold reads off Rust source, and it reads strings.
+        // It has no name for another kind of scalar, so that stays Unknown.
+        AbsVal::Known(_) => Fact::Unknown,
         AbsVal::Absent => Fact::Absent,
         AbsVal::Unknown => Fact::Unknown,
         AbsVal::OneOf(vs) => Fact::OneOf(vs.into_iter().collect()),
         AbsVal::Array(xs) => Fact::Array(xs.into_iter().map(abs_fact).collect()),
-        AbsVal::Record(m) => {
+        AbsVal::Record(m) | AbsVal::Whole(m) => {
             Fact::Record(m.into_iter().map(|(k, v)| (k, abs_fact(v))).collect())
         }
     }

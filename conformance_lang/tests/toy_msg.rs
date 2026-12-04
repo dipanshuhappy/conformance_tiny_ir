@@ -1,7 +1,8 @@
 use conformance_lang::{
-    all, eval_schema, matches as matches_text, msg_toy_schema, nested, observe, one_of, or_absent,
-    pred_eq, pred_in, refine, shape, unique, when, AbsVal, Fact, Field, FindingKind, Form,
-    Invariant, Locator, Predicate, Refine, Schema, ValueCtx,
+    absent, all, eval_schema, matches as matches_text, msg_toy_schema, nested, observe, one_of,
+    or_absent, pred_defined, pred_eq, pred_in, pred_not, refine, refine_score, shape, undecidable,
+    unique, when, AbsVal, Fact, Field, FindingKind, Form, Invariant, Locator, Predicate, Refine,
+    Schema, ValueCtx,
 };
 
 /// Domain crate (Ampere would own these). Typed `Refine<str>`; Schema erases.
@@ -64,6 +65,131 @@ fn one_of_kind_with_absent_name_fails_hi_arm() {
     let report = eval_schema(&schema, &ctx, None);
     assert!(!report.ok());
     assert!(report.fails().any(|f| f.field == "name"));
+}
+
+/// One rule on `name`, nothing else: the photo is the only thing that varies.
+fn name_rule(rule: Invariant) -> Schema {
+    Schema {
+        name: "Msg".into(),
+        width: None,
+        fields: vec![Field {
+            name: "name".into(),
+            locator: Locator::Path("name".into()),
+            invariants: vec![rule],
+            wire: None,
+        }],
+        rest: None,
+        rewrites: vec![],
+    }
+}
+
+/// `kind` is hi on one path and bye on another. A bye with a name is illegal,
+/// however the rule spells "bye": `kind == bye` and `not(kind == hi)` are the
+/// same slice of this photo.
+#[test]
+fn not_predicate_reads_each_path_of_a_one_of_photo() {
+    let ctx = ValueCtx::default()
+        .one_of("kind", ["hi", "bye"])
+        .lit("name", "Ada");
+    let spelled = name_rule(when(pred_eq("kind", "bye"), absent()));
+    let negated = name_rule(when(pred_not(pred_eq("kind", "hi")), absent()));
+    for schema in [&spelled, &negated] {
+        let report = eval_schema(schema, &ctx, None);
+        let fail = report.fails().next().expect("the bye path has a name");
+        assert_eq!(fail.field, "name");
+        assert!(fail.message.contains("absent"), "{}", fail.message);
+    }
+}
+
+/// The same split, one level down: a `when` inside `all` is still a `when`.
+#[test]
+fn not_predicate_splits_inside_a_compose() {
+    let ctx = ValueCtx::default()
+        .one_of("kind", ["hi", "bye"])
+        .lit("name", "Ada");
+    let schema = name_rule(Invariant::All(vec![when(
+        pred_not(pred_eq("kind", "hi")),
+        absent(),
+    )]));
+    assert!(eval_schema(&schema, &ctx, None).fails().any(|f| f.field == "name"));
+}
+
+/// The split must not invent a Fail: no path here is a bye with a name.
+#[test]
+fn not_predicate_passes_when_no_path_is_illegal() {
+    let schema = name_rule(when(pred_not(pred_eq("kind", "hi")), absent()));
+    let only_hi = ValueCtx::default().one_of("kind", ["hi"]).lit("name", "Ada");
+    assert!(eval_schema(&schema, &only_hi, None).findings.is_empty());
+    let no_name = ValueCtx::default()
+        .one_of("kind", ["hi", "bye"])
+        .absent("name");
+    assert!(eval_schema(&schema, &no_name, None).findings.is_empty());
+}
+
+/// A rule that cannot decide: the host it would ask is down.
+fn cannot_tell() -> Invariant {
+    refine_score(|_| undecidable("host is down")).into()
+}
+
+fn kinds_of(schema: &Schema, ctx: &ValueCtx) -> Vec<FindingKind> {
+    eval_schema(schema, ctx, None)
+        .findings
+        .into_iter()
+        .map(|f| f.kind)
+        .collect()
+}
+
+/// Combining answers has one law: a Fail is a Fail, wherever it stands. A rule
+/// that cannot decide may not hide a Known-illegal value that the next rule sees.
+#[test]
+fn all_fails_a_known_illegal_value_whichever_rule_comes_first() {
+    let ctx = ValueCtx::default().lit("name", "nope");
+    let illegal = || one_of(&["Ada"]);
+    for rules in [vec![illegal(), cannot_tell()], vec![cannot_tell(), illegal()]] {
+        let schema = name_rule(Invariant::All(rules));
+        assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Fail]);
+    }
+    // and with nothing illegal, "cannot tell" is still not a pass
+    let schema = name_rule(Invariant::All(vec![cannot_tell(), one_of(&["nope"])]));
+    assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Undecidable]);
+}
+
+/// The same law across paths. On the `bye` path the rule cannot decide; on the
+/// `hi` path a name is Known-illegal. The first path may not hide the second.
+#[test]
+fn when_fails_a_known_illegal_path_behind_an_undecided_one() {
+    let ctx = ValueCtx::default()
+        .one_of("kind", ["bye", "hi"])
+        .lit("name", "Ada");
+    let per_path = Invariant::All(vec![
+        when(pred_eq("kind", "bye"), cannot_tell()),
+        when(pred_eq("kind", "hi"), absent()),
+    ]);
+    let schema = name_rule(when(pred_in("kind", &["bye", "hi"]), per_path));
+    assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Fail]);
+}
+
+/// A predicate is three-valued too. `true or ?` is true and `false and ?` is
+/// false, whichever side the unread field is on.
+#[test]
+fn a_predicate_does_not_depend_on_the_order_of_its_parts() {
+    // `other` was never observed, so `defined(other)` cannot be decided.
+    let ctx = ValueCtx::default().lit("kind", "hi").lit("name", "Ada");
+    let unread = || pred_defined("other");
+    let is_hi = || pred_eq("kind", "hi");
+    let is_bye = || pred_eq("kind", "bye");
+
+    for either in [vec![unread(), is_hi()], vec![is_hi(), unread()]] {
+        let schema = name_rule(when(Predicate::Or(either), absent()));
+        assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Fail], "true or ? is true");
+    }
+    for both in [vec![unread(), is_bye()], vec![is_bye(), unread()]] {
+        let schema = name_rule(when(Predicate::And(both), absent()));
+        assert_eq!(kinds_of(&schema, &ctx), [], "false and ? is false: the rule does not apply");
+    }
+    // nothing settles it: still not decided
+    let schema = name_rule(when(Predicate::And(vec![unread(), is_hi()]), absent()));
+    assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Undecidable]);
 }
 
 #[test]
@@ -130,6 +256,7 @@ fn observe_fold_uses_locator_to_read() {
             invariants: vec![conformance_lang::at(37), conformance_lang::width(11)],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     };
     let ctx = observe(&schema, |f| match f.locator.key() {
@@ -160,6 +287,7 @@ fn geometry_at_width() {
             invariants: vec![at(37), width(11)],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     };
     let ok = ValueCtx::default().with_wire("amount", 37, 11);
@@ -198,6 +326,7 @@ fn sequential_wire_fragments_fold_to_absolute_geometry() {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![],
     };
 
@@ -239,6 +368,7 @@ fn tiling_overlap_fails() {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![],
     };
     let ctx = observe(&schema, |f| match f.name.as_str() {
@@ -276,6 +406,7 @@ fn tiling_holes_are_padding() {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![],
     };
     let ctx = observe(&schema, |f| match f.name.as_str() {
@@ -307,6 +438,7 @@ fn tiling_one_span_does_not_demand_the_rest() {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![],
     };
     let ctx = ValueCtx::default().with_wire("amount", 37, 11);
@@ -341,6 +473,7 @@ fn pred_in_and_shape() {
                 wire: None,
             },
         ],
+        rest: None,
         rewrites: vec![],
     };
     let fail = ValueCtx::default()
@@ -511,6 +644,7 @@ fn slot(name: &str, inv: impl Into<Invariant>) -> Schema {
             invariants: vec![inv.into()],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     }
 }
@@ -745,6 +879,7 @@ fn erro_schema() -> Schema {
             invariants: vec![one_of(&["01", "02"])],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     }
 }
@@ -759,6 +894,7 @@ fn wrap_schema() -> Schema {
             invariants: vec![or_absent(nested(erro_schema()))],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     }
 }
@@ -795,6 +931,7 @@ fn nested_array_walks_each_record() {
             invariants: vec![nested(erro_schema())],
             wire: None,
         }],
+        rest: None,
         rewrites: vec![],
     };
     let ok = ValueCtx::default().array_of(

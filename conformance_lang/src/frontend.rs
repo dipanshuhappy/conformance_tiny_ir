@@ -15,8 +15,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Field, Form, Invariant, Locator, Predicate, Refine, Rewrite, Schema, WireMeta};
-use crate::stdlib::matches;
+use crate::absval::Atom;
+use crate::ir::{
+    Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, Rewrite, Rule, Schema,
+    WireMeta,
+};
+use crate::stdlib::{is, length, matches, multiple_of, one_of_atoms, range};
 
 /// Domain names a frontend may cite (`eci`, `uuid`, a recon predicate).
 ///
@@ -52,6 +56,13 @@ pub struct SchemaData {
     pub fields: Vec<FieldData>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub rewrites: Vec<RewriteData>,
+    /// The rule for every name `fields` does not list. Left out: no rule.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rest: Option<Vec<InvData>>,
+    /// Rules with a name, for `use` — in this schema and in the ones nested
+    /// in it. A rule may use itself: that is what the name is for.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub defs: BTreeMap<String, Vec<InvData>>,
 }
 
 /// A `Field` written as data. `Locator` and `WireMeta` already are data.
@@ -88,7 +99,32 @@ pub enum InvData {
     Matches(String),
     /// A domain name. Resolved through [`Refines`]; never reaches the Schema.
     Refine(String),
+    /// Exactly one scalar of this kind. A data word: built here, like `Matches`.
+    Is(Kind),
+    /// Exactly one scalar, equal to one of these — of any kind.
+    In(Vec<Atom>),
+    /// One number inside these bounds.
+    Range(Range),
+    /// One number that is a whole number of this (whole) step.
+    MultipleOf(f64),
+    /// The length of a string, in code points, or of a list, in items.
+    Length {
+        #[cfg_attr(feature = "serde", serde(default))]
+        min: Option<usize>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        max: Option<usize>,
+    },
     Nested(SchemaData),
+    /// A list, and this rule on every item of it.
+    Each(Box<InvData>),
+    /// A list, and this rule on every item from one place on.
+    EachFrom(usize, Box<InvData>),
+    /// Exactly one of these.
+    One(Vec<InvData>),
+    /// A rule from `defs`, by name.
+    Use(String),
+    /// A list, and this rule on the item at one place.
+    Item(usize, Box<InvData>),
     At(usize),
     Width(usize),
     When {
@@ -116,6 +152,28 @@ pub enum BuildError {
         #[source]
         source: regex::Error,
     },
+    #[error("`{schema}.{field}`: no rule named `{name}`")]
+    UnknownRule {
+        schema: String,
+        field: String,
+        name: String,
+    },
+    #[error("`{schema}.{field}`: multipleOf({step}) is not a whole, non-zero step")]
+    BadStep {
+        schema: String,
+        field: String,
+        step: f64,
+    },
+}
+
+impl BuildError {
+    fn bad_step(site: &Site<'_>, step: f64) -> Self {
+        BuildError::BadStep {
+            schema: site.schema.into(),
+            field: site.field.into(),
+            step,
+        }
+    }
 }
 
 /// Where a lowering error happened. Carried so the message names the slot.
@@ -124,10 +182,42 @@ struct Site<'a> {
     field: &'a str,
 }
 
+/// What a name in the data may stand for while it is lowered.
+#[derive(Clone)]
+struct Names<'a> {
+    refines: &'a Refines,
+    rules: BTreeMap<String, Rule>,
+}
+
 impl SchemaData {
     /// Lower data to the one `Schema`. Domain names resolve through `refines`.
     pub fn build(self, refines: &Refines) -> Result<Schema, BuildError> {
+        self.build_in(&Names {
+            refines,
+            rules: BTreeMap::new(),
+        })
+    }
+
+    fn build_in(self, outer: &Names<'_>) -> Result<Schema, BuildError> {
         let name = self.name;
+        // Every name exists before any body is lowered, so a body can use its
+        // own name, or one defined after it.
+        let mut names = outer.clone();
+        for rule in self.defs.keys() {
+            names.rules.insert(rule.clone(), Rule::named(rule.clone()));
+        }
+        let refines = &names;
+        for (rule, body) in self.defs {
+            let site = Site {
+                schema: &name,
+                field: &rule,
+            };
+            let body = lower_each(body, refines, &site)?;
+            names.rules[&rule].bind(match body.len() {
+                1 => body.into_iter().next().expect("one"),
+                _ => Invariant::All(body),
+            });
+        }
         let mut fields = Vec::with_capacity(self.fields.len());
         for f in self.fields {
             let site = Site {
@@ -158,16 +248,27 @@ impl SchemaData {
                 then,
             });
         }
+        let rest = match self.rest {
+            None => None,
+            Some(rules) => {
+                let site = Site {
+                    schema: &name,
+                    field: "(rest)",
+                };
+                Some(lower_each(rules, refines, &site)?)
+            }
+        };
         Ok(Schema {
             name,
             width: self.width,
             fields,
             rewrites,
+            rest,
         })
     }
 }
 
-fn lower(inv: InvData, refines: &Refines, site: &Site<'_>) -> Result<Invariant, BuildError> {
+fn lower(inv: InvData, refines: &Names<'_>, site: &Site<'_>) -> Result<Invariant, BuildError> {
     Ok(match inv {
         InvData::OneOf(vs) => Invariant::OneOf(vs),
         InvData::Defined => Invariant::Defined,
@@ -186,6 +287,7 @@ fn lower(inv: InvData, refines: &Refines, site: &Site<'_>) -> Result<Invariant, 
             .into(),
         InvData::Refine(name) => {
             refines
+                .refines
                 .get(&name)
                 .cloned()
                 .ok_or_else(|| BuildError::UnknownRefine {
@@ -194,7 +296,34 @@ fn lower(inv: InvData, refines: &Refines, site: &Site<'_>) -> Result<Invariant, 
                     name,
                 })?
         }
-        InvData::Nested(inner) => Invariant::Nested(Box::new(inner.build(refines)?)),
+        InvData::Is(kind) => is(kind),
+        InvData::In(values) => one_of_atoms(values),
+        InvData::Range(bounds) => range(bounds),
+        InvData::MultipleOf(step) => {
+            multiple_of(step).map_err(|_| BuildError::bad_step(site, step))?
+        }
+        InvData::Length { min, max } => length(min, max),
+        InvData::Nested(inner) => Invariant::Nested(Box::new(inner.build_in(refines)?)),
+        InvData::Each(rule) => Invariant::Each {
+            from: 0,
+            rule: Box::new(lower(*rule, refines, site)?),
+        },
+        InvData::EachFrom(from, rule) => Invariant::Each {
+            from,
+            rule: Box::new(lower(*rule, refines, site)?),
+        },
+        InvData::One(xs) => Invariant::One(lower_each(xs, refines, site)?),
+        InvData::Use(name) => match refines.rules.get(&name) {
+            Some(rule) => rule.used(),
+            None => {
+                return Err(BuildError::UnknownRule {
+                    schema: site.schema.into(),
+                    field: site.field.into(),
+                    name,
+                })
+            }
+        },
+        InvData::Item(at, rule) => Invariant::Item(at, Box::new(lower(*rule, refines, site)?)),
         InvData::When { pred, then } => Invariant::When {
             pred,
             then: Box::new(lower(*then, refines, site)?),
@@ -206,7 +335,7 @@ fn lower(inv: InvData, refines: &Refines, site: &Site<'_>) -> Result<Invariant, 
 
 fn lower_each(
     xs: Vec<InvData>,
-    refines: &Refines,
+    refines: &Names<'_>,
     site: &Site<'_>,
 ) -> Result<Vec<Invariant>, BuildError> {
     xs.into_iter().map(|x| lower(x, refines, site)).collect()

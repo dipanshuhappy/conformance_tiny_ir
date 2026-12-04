@@ -12,7 +12,7 @@ serde = ["dep:serde"]
 regex = "1"
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "1"
-syn = { version = "2", features = ["full"] }
+syn = { version = "2", features = ["full", "visit"] }
 
 [dev-dependencies]
 serde_json = "1"

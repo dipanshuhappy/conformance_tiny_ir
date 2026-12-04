@@ -15,10 +15,10 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 use conformance_lang::{
-    eval_schema, fail, pass, refine_score, undecidable, AbsVal, FindingKind, Refines, Schema,
-    SchemaData, Score, ValueCtx,
+    eval_schema, fail, pass, refine_score, refine_score_on, undecidable, AbsVal, Atom,
+    FindingKind, Refines, Schema, SchemaData, Score, Value as Known, ValueCtx,
 };
-use napi::{Env, JsFunction, JsObject, Result, ValueType};
+use napi::{Env, JsFunction, JsObject, JsUnknown, Result, ValueType};
 use serde_json::{Map, Value};
 
 fn reason(msg: impl Into<String>) -> napi::Error {
@@ -71,10 +71,51 @@ impl Drop for Lent {
     }
 }
 
+/// What a host callable is handed: one string (and each string of a list), or
+/// the whole Known value at that field. The host says which when it promises
+/// the name.
+#[derive(Clone, Copy)]
+enum Arg<'a> {
+    Str(&'a str),
+    Whole(&'a Known),
+}
+
+impl std::fmt::Debug for Arg<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Arg::Str(s) => write!(f, "{s:?}"),
+            Arg::Whole(v) => write!(f, "{v:?}"),
+        }
+    }
+}
+
+fn to_js(env: &Env, value: &Known) -> Result<JsUnknown> {
+    Ok(match value {
+        Known::Atom(Atom::Str(s)) => env.create_string(s)?.into_unknown(),
+        Known::Atom(Atom::Num(n)) => env.create_double(*n)?.into_unknown(),
+        Known::Atom(Atom::Bool(b)) => env.get_boolean(*b)?.into_unknown(),
+        Known::Atom(Atom::Null) => env.get_null()?.into_unknown(),
+        Known::List(xs) => {
+            let mut arr = env.create_array_with_length(xs.len())?;
+            for (i, x) in xs.iter().enumerate() {
+                arr.set_element(i as u32, to_js(env, x)?)?;
+            }
+            arr.into_unknown()
+        }
+        Known::Record(m) => {
+            let mut obj = env.create_object()?;
+            for (k, v) in m {
+                obj.set_named_property(k, to_js(env, v)?)?;
+            }
+            obj.into_unknown()
+        }
+    })
+}
+
 /// `a → Score`, across the boundary. What depends on **this value** is a Score:
 /// the host threw or answered a non-boolean for it → Undecidable. Setup errors
 /// never reach here — `eval` throws on them before scoring.
-fn call_host(id: usize, value: &str) -> Score {
+fn call_host(id: usize, value: Arg<'_>) -> Score {
     let lent = Lent(HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut h| h.take())));
     let Some(host) = lent.0.as_ref() else {
         return undecidable("host refines are not reachable from this call");
@@ -82,7 +123,11 @@ fn call_host(id: usize, value: &str) -> Score {
     let Some(f) = host.impls.get(id) else {
         return undecidable(format!("host refine #{id} is out of range"));
     };
-    let arg = match host.env.create_string(value) {
+    let arg = match value {
+        Arg::Str(s) => host.env.create_string(s).map(|s| s.into_unknown()),
+        Arg::Whole(v) => to_js(&host.env, v),
+    };
+    let arg = match arg {
         Ok(a) => a,
         Err(e) => return undecidable(format!("could not pass the value to the host: {e}")),
     };
@@ -104,24 +149,37 @@ fn call_host(id: usize, value: &str) -> Score {
     }
 }
 
+/// The two ways a host can hand over a photo. They differ in exactly two
+/// readings, and in nothing else.
+#[derive(Clone, Copy, PartialEq)]
+enum Seen {
+    /// `values`: an observation. A missing key was not looked at, and `null`
+    /// is the fact "this is Absent".
+    Observed,
+    /// `value`: the value itself. Nothing is unobserved, so a missing key is
+    /// Absent — and `null` is free to be the value null.
+    Whole,
+}
+
 /// JSON → one photo value, consuming the parsed tree (strings move, not copy).
-/// No markers: an object is always a Record.
-fn abs(v: Value) -> std::result::Result<AbsVal, String> {
-    Ok(match v {
-        Value::String(s) => AbsVal::Known(s),
+/// No markers: an object is always a record.
+fn abs(v: Value, seen: Seen) -> AbsVal {
+    match v {
+        Value::String(s) => AbsVal::Known(Atom::Str(s)),
+        // serde_json holds no NaN or infinity, so every number has an f64.
+        Value::Number(n) => n.as_f64().map_or(AbsVal::Unknown, AbsVal::num),
+        Value::Bool(b) => AbsVal::bool(b),
+        Value::Null if seen == Seen::Whole => AbsVal::Known(Atom::Null),
         Value::Null => AbsVal::Absent,
-        Value::Array(xs) => AbsVal::Array(
-            xs.into_iter()
-                .map(abs)
-                .collect::<std::result::Result<_, _>>()?,
-        ),
-        Value::Object(m) => AbsVal::Record(
-            m.into_iter()
-                .map(|(k, v)| Ok((k, abs(v)?)))
-                .collect::<std::result::Result<_, String>>()?,
-        ),
-        other => return Err(format!("not a photo value: {other}")),
-    })
+        Value::Array(xs) => AbsVal::Array(xs.into_iter().map(|x| abs(x, seen)).collect()),
+        Value::Object(m) => {
+            let members = m.into_iter().map(|(k, v)| (k, abs(v, seen))).collect();
+            match seen {
+                Seen::Observed => AbsVal::Record(members),
+                Seen::Whole => AbsVal::Whole(members),
+            }
+        }
+    }
 }
 
 /// Mark one path Unknown. Unknown is a fact about the *observation*, so it
@@ -152,7 +210,7 @@ fn set_unknown(
         .or_insert_with(|| AbsVal::Record(BTreeMap::new()));
     for seg in mids {
         cur = match cur {
-            AbsVal::Record(m) => m
+            AbsVal::Record(m) | AbsVal::Whole(m) => m
                 .entry((*seg).into())
                 .or_insert_with(|| AbsVal::Record(BTreeMap::new())),
             AbsVal::Array(xs) => seg
@@ -164,7 +222,7 @@ fn set_unknown(
         };
     }
     match cur {
-        AbsVal::Record(m) => match m.entry((*leaf).into()) {
+        AbsVal::Record(m) | AbsVal::Whole(m) => match m.entry((*leaf).into()) {
             Entry::Vacant(e) => {
                 e.insert(AbsVal::Unknown);
                 Ok(())
@@ -178,19 +236,27 @@ fn set_unknown(
     }
 }
 
-/// `{ "values": {…}, "unknown": ["path", …] }`. Any other top-level key is an
-/// error: a photo in the wrong shape would otherwise read as all-unobserved
-/// and score green.
+/// `{ "values": {…}, "unknown": ["path", …] }` — an observation; or
+/// `{ "value": {…}, "unknown": ["path", …] }` — the whole value, less the parts
+/// the host could not hand over. Any other top-level key is an error: a photo
+/// in the wrong shape would otherwise read as all-unobserved and score green.
 fn photo(json: &str) -> Result<ValueCtx> {
     let Value::Object(mut top) =
         serde_json::from_str(json).map_err(|e| reason(format!("photo is not JSON: {e}")))?
     else {
         return Err(reason("photo must be an object"));
     };
-    let values = match top.remove("values") {
-        None => Map::new(),
-        Some(Value::Object(m)) => m,
-        Some(_) => return Err(reason("photo `values` must be an object")),
+    let (values, seen) = match (top.remove("values"), top.remove("value")) {
+        (Some(_), Some(_)) => {
+            return Err(reason(
+                "photo has both `values` and `value`; it is an observation or a whole value, not both",
+            ))
+        }
+        (None, None) => (Map::new(), Seen::Observed),
+        (Some(Value::Object(m)), None) => (m, Seen::Observed),
+        (None, Some(Value::Object(m))) => (m, Seen::Whole),
+        (Some(_), None) => return Err(reason("photo `values` must be an object")),
+        (None, Some(_)) => return Err(reason("photo `value` must be an object")),
     };
     let unknown = match top.remove("unknown") {
         None => Vec::new(),
@@ -199,13 +265,16 @@ fn photo(json: &str) -> Result<ValueCtx> {
     };
     if let Some(stray) = top.keys().next() {
         return Err(reason(format!(
-            "photo has key `{stray}`; expected only `values` and `unknown`"
+            "photo has key `{stray}`; expected only `values` or `value`, and `unknown`"
         )));
     }
 
-    let mut ctx = ValueCtx::default();
+    let mut ctx = ValueCtx {
+        whole: seen == Seen::Whole,
+        ..ValueCtx::default()
+    };
     for (field, v) in values {
-        ctx.values.insert(field, abs(v).map_err(reason)?);
+        ctx.values.insert(field, abs(v, seen));
     }
     for path in unknown {
         let Value::String(path) = path else {
@@ -245,21 +314,43 @@ impl Conformance {
     /// `refineNames` are the domain names this host promises to implement. A
     /// name the schema cites but this list omits is a **build error** — the
     /// Schema is never quietly built without it.
+    ///
+    /// A name in `refineNames` is `string → boolean`, called for one string and
+    /// for each string of a list. A name in `valueRefineNames` is
+    /// `value → boolean`, called once with the whole Known value at its field.
     #[napi(constructor)]
-    pub fn new(schema_json: String, refine_names: Vec<String>) -> Result<Self> {
-        let data: SchemaData = serde_json::from_str(&schema_json)
+    pub fn new(
+        schema_json: String,
+        refine_names: Vec<String>,
+        value_refine_names: Option<Vec<String>>,
+    ) -> Result<Self> {
+        // A schema nests as deep as the thing it describes. The frontend that
+        // wrote it bounds that depth; the parser's own limit is for input it
+        // cannot trust.
+        let mut text = serde_json::Deserializer::from_str(&schema_json);
+        text.disable_recursion_limit();
+        let data = <SchemaData as serde::Deserialize>::deserialize(&mut text)
             .map_err(|e| napi::Error::from_reason(format!("schema is not SchemaData: {e}")))?;
         let mut refines = Refines::new();
         for (id, name) in refine_names.iter().enumerate() {
-            refines = refines.with(name, refine_score(move |s| call_host(id, s)));
+            refines = refines.with(name, refine_score(move |s| call_host(id, Arg::Str(s))));
+        }
+        let mut names = refine_names;
+        for name in value_refine_names.unwrap_or_default() {
+            if names.contains(&name) {
+                return Err(reason(format!("refine `{name}` is promised twice")));
+            }
+            let id = names.len();
+            refines = refines.with(
+                &name,
+                refine_score_on::<Known>(move |v| call_host(id, Arg::Whole(v))),
+            );
+            names.push(name);
         }
         let schema = data
             .build(&refines)
             .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-        Ok(Self {
-            schema,
-            names: refine_names,
-        })
+        Ok(Self { schema, names })
     }
 
     #[napi]

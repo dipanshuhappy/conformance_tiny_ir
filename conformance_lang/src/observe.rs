@@ -55,18 +55,28 @@ impl WireFragment {
     }
 }
 
-fn fact_abs(fact: Fact) -> AbsVal {
-    match fact {
-        Fact::Lit(s) => AbsVal::Known(s),
+/// `None` is no label at all: nothing is known, not even that it is there.
+fn fact_abs(fact: Fact) -> Option<AbsVal> {
+    Some(match fact {
+        Fact::Lit(s) => AbsVal::known(s),
         Fact::Absent => AbsVal::Absent,
         Fact::Unknown => AbsVal::Unknown,
+        Fact::Unobserved => return None,
         Fact::OneOf(vs) => AbsVal::OneOf(vs.into_iter().collect()),
-        Fact::Array(xs) => AbsVal::Array(xs.into_iter().map(fact_abs).collect()),
-        Fact::Record(m) => {
-            AbsVal::Record(m.into_iter().map(|(k, v)| (k, fact_abs(v))).collect())
-        }
+        // An item of a list is there, whatever it is.
+        Fact::Array(xs) => AbsVal::Array(
+            xs.into_iter()
+                .map(|x| fact_abs(x).unwrap_or(AbsVal::Unknown))
+                .collect(),
+        ),
+        // A member nothing is known of is a name that is not in the record.
+        Fact::Record(m) => AbsVal::Record(
+            m.into_iter()
+                .filter_map(|(k, v)| Some((k, fact_abs(v)?)))
+                .collect(),
+        ),
         Fact::Wire { .. } => AbsVal::Unknown,
-    }
+    })
 }
 
 /// One write into a `ValueCtx`. Unfold, layout, and fingers all emit these.
@@ -74,7 +84,11 @@ fn fact_abs(fact: Fact) -> AbsVal {
 pub enum Fact {
     Lit(String),
     Absent,
+    /// Some value that **is there**; which one is not known.
     Unknown,
+    /// Nothing is known — not the value, and not whether it is there. A write
+    /// the observer could not read leaves the field like this.
+    Unobserved,
     OneOf(Vec<String>),
     Array(Vec<Fact>),
     Record(std::collections::BTreeMap<String, Fact>),
@@ -88,14 +102,12 @@ impl ValueCtx {
             Fact::Lit(s) => self.lit(field, s),
             Fact::Absent => self.absent(field),
             Fact::Unknown => self.unknown(field),
+            Fact::Unobserved => self.forget(field),
             Fact::OneOf(vs) => self.one_of(field, vs),
-            Fact::Array(xs) => self.array_of(
-                field,
-                xs.into_iter().map(fact_abs).collect(),
-            ),
-            Fact::Record(m) => {
-                self.record(field, m.into_iter().map(|(k, v)| (k, fact_abs(v))))
-            }
+            fact @ (Fact::Array(_) | Fact::Record(_)) => match fact_abs(fact) {
+                Some(val) => self.seen(field, val),
+                None => self.forget(field),
+            },
             Fact::Wire { pos, len } => self.with_wire(field, pos, len),
         }
     }
