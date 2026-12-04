@@ -17,7 +17,7 @@ Not a `{ }` / `fn -> T` hunt. Not Lean. Not recon’s per-field phone book as th
 
 | | |
 |---|---|
-| Schema | Allowed tuples (`Msg`, a TRACS line, …) |
+| Schema | Allowed tuples (`Msg`, a TRACS line, …). Its fields, and optionally `rest`: the rule for every name it does not list |
 | Field + Locator | Coordinate; Path / Wire / Tag on the *message*, not the Rust name |
 | Invariant | A **refine** on a slot (see below). Today’s arms are values of that type. |
 | Predicate | Gates `when` (`kind == "hi"`, `cancel ∈ {09,10}`, And of those) |
@@ -38,6 +38,8 @@ type Score      = Pass | Fail | Undecidable
 type Refine a   = a → Score
 refine, all     : Refine a → Refine a → Refine a     -- And
 ```
+
+Answers combine by one law, and it reads no order: a **Fail is a Fail wherever it stands**; failing that, one Undecidable leaves the whole Undecidable; only all-Pass is Pass. So `all(A, B)` is `all(B, A)`, and a rule that cannot decide never hides a Known-illegal value the next rule sees. The paths of a `when` combine the same way. A predicate is three-valued by the same reading: one `false` settles an `and`, one `true` settles an `or`, on whichever side the unread part stands.
 
 `a` is whatever **lift** said the slot is — not only `String`.
 
@@ -76,6 +78,18 @@ apply _ missing     = Undecidable
 apply _ Unknown     = Undecidable
 ```
 
+**A scalar has a kind.** `Known` holds an atom: a string, a number, a boolean, or null. `5` is not the `"5"` that spells it. `one_of` is a set of strings, so a number is never in it; a `Refine str` handed a number is a Fail, because it is Known and it is not a string. `a` picks the read: `str` / `f64` / `bool` read one scalar, and each scalar of a list.
+
+**Whole.** A record photo is an **observation**: a name that is not in it was *not looked at*. That is the right default for a walk over code — and it is why a validator may not be run on it, since it would Fail what was merely unseen. A record seen **whole** is the other case: the value itself was in hand, so a name that is not in it is Absent and nothing is unobserved. `Refine Value` reads a whole Known value at once — a list is one value there, not each of its items:
+
+```text
+apply r v           = r (value of v)   -- Refine Value: whole, and Known all the way down
+apply _ v           = Undecidable      -- a hole anywhere: Unknown, or a record not seen whole
+apply _ Absent      = Fail
+```
+
+This is `lift(struct S) → Refine (photo of S)`. A whole-record validator is one `Refine` — the coarsest legal region, not a special case, and no arm was added for it.
+
 `#[enum_]` writes `one_of`. `#[refine(path)]` writes `path()`. `#[refine(|x|)]` is the same refine on this slot. A 2.2 auth `Single` is `Refine` of that constructor. Same inhabitant scored twice is `all`, not a pipe.
 
 **Map / filter / fold:** the transition `f` is map (`σ → σ'`). Observe is fold (photo). Refine / `when` / Eval are filter. `rewrite` is a filter on **one write**, not a refine and not the map.
@@ -83,6 +97,30 @@ apply _ Unknown     = Undecidable
 **Domain refines:** `fn eci() -> Refine<str>`. `#[refine(eci)]` is `let r: Refine<str> = eci()` (lift after Option peel) then **erase** to `Invariant` on the Schema. This slot only = `#[refine(|x|)]`, same type. Expand-time `compile_error!` only `apply`s **data** (`one_of`, `defined`, …). A domain check is runtime Eval.
 
 **Regex sugar:** `matches(pattern)` compiles `pattern` once when Schema is built and returns `Refine<str>`. Matching is against the whole string. An invalid pattern is a Schema-construction error; it never becomes `Fail`. YAML `matches:` lowers here. This is sugar, not an `Invariant` arm.
+
+**Data words.** `matches` is one of a family: a rule that is *written* as data and *built* into a refine when the Schema is. None is an `Invariant` arm.
+
+```text
+is kind            =  exactly one scalar of this kind   -- string · number · integer · boolean · null
+in [a, …]          =  exactly one scalar, equal to one  -- `one_of` for values that are not all strings
+range {gt ge lt le}=  one number inside these bounds
+multipleOf n       =  one number, a whole number of n   -- n whole; anything else is a build error
+length {min max}   =  code points of a string, or items of a list
+```
+
+`is` / `in` / `range` read `Refine Atom`: exactly one scalar, so a list of them is not one. `length` reads the label itself, because how long a list is does not depend on what its items are. An integer is a number a JS number holds exactly. A word that cannot mean what it says (`multipleOf 0.1`: is 0.3 three steps?) is refused when the Schema is built, like a bad pattern — it is never built into a rule that guesses.
+
+**Each.** `each(R)` is `lift(Vec<T>) → each element: Refine T`, as an arm: a list, and `R` on every item. An item is scored as its own slot — named by its place (`tags[2]`), with the fields beside the list still in view for a `when`. Items combine like any "all of". `nested` already walks each record of a list and names the member that is wrong; `each(shape(record))` is what says an item is one record and not a list of them. `each_from(n, R)` is the same from place `n` on: the items after a tuple's listed places.
+
+**Item.** `item(i, R)` is the same slot, for one place: a list, and `R` on the item at `i`. A place past the end of the list is Absent — so a required place fails there, and `any(R, absent)` does not. A tuple is `item` for each place and a `length`.
+
+**Any.** When nothing fits, `any` says why for each option (`fits none of 2 options: (1) …; (2) …`). "Or not there" is not said of a value that is there, so `or_absent` still reads as its one rule.
+
+**One.** `one` is the third way to compose, beside `all` and `any`: **exactly one** option fits. Two that fit is a Fail whatever the rest say. An option that cannot be decided might be the second that fits, or the only one — so with fewer than two fitting, it leaves the whole undecided.
+
+**A rule by name.** A tree is a node whose kids are trees: the rule has to mention itself. `Rule::named("Tree")` makes the name first; its body is bound after, so the body can `use` the name. Scoring ends when the value does, because each use goes one level into it. A rule that never reaches the value (`X = use X`) is cut off 64 deep and is Undecidable — not a pass, not a fail, not a crash. A name has no expand-time quote: like `nested`, it is scored at runtime.
+
+**Rest.** A Schema lists names; `rest` is the rule for every name it does not list. `rest: [absent]` is "there are no others"; `rest: [is number]` with no fields is a record of numbers; no `rest` leaves other names nobody's business. On a photo that was not seen whole, a name that is seen and illegal is a Fail already — and none seen is not "there are none", so it is Undecidable, never a pass.
 
 Not in the kernel: `shape` as `#`, `#[len]` as UUID (wire), rustc `typeof` as *P*.
 
@@ -112,6 +150,11 @@ an unresolved name is a **Schema-construction error** — the same class as an
 invalid `matches` pattern, never a `Fail`. Not a dropped invariant: a dropped
 invariant is a Schema that is green and *cannot go red*.
 
+A rule's name is data too. `defs` names rules — for this schema and the ones
+nested in it — and `use` is one of them by name. Every name exists before any
+body is lowered, so a body may use itself or a rule defined after it. `use` of a
+name nobody defined is the same construction error.
+
 Capability is how much of a source lowers, not a second kernel:
 
 | A source that gives… | Lands as | Scored |
@@ -119,12 +162,14 @@ Capability is how much of a source lowers, not a second kernel:
 | quotable data (`one_of`, `defined`, `shape`, `at`/`width`, `when`, …) | those arms | expand-time driver **and** Eval |
 | a pattern | `Matches` → `Refine str` | runtime Eval |
 | a domain name | `Refines` lookup → that `Refine a` | runtime Eval |
-| only a validator | one `Refine` on the record photo | **not reachable yet** |
+| only a validator | one `Refine Value` on the record photo | runtime Eval, on a **whole** value |
 
 The last rung needs no new arm — it is the coarsest legal region, not a special
-case — but it is not built: `Photo` is implemented for `String` only, so a
-refine over `AbsVal::Record` cannot be named. That is the `lift(struct S) →
-Refine (photo of S)` hole, not a frontend hole.
+case. It is also what makes a frontend **total**: whatever a source cannot give
+as data, it can still give as a validator. So a rule is never dropped for want
+of a data form; it only lands lower on this table. The rungs differ in what a
+*partial* photo can decide. Data arms score what was seen. A validator needs
+the whole value, and is Undecidable until it has one.
 
 `Refines` is the consumer's table; this crate still owns no `uuid` / `eci`.
 
@@ -136,8 +181,11 @@ live only for the span of one Eval. So the Schema stays `Send + Sync` and
 cacheable, patterns compile once, and no foreign value is ever stored in it.
 That is the whole reason the boundary needs no `unsafe`.
 
-Across that boundary the contract is `Known string → bool`, because `apply`
-decides Unknown / Absent / unobserved before the host is ever called.
+Across that boundary the contract is `Known a → bool`, because `apply` decides
+Unknown / Absent / unobserved before the host is ever called. The host says
+which `a` when it promises a name: a string (called for one string, and for
+each string of a list), or the whole value at that field (called once). A host
+is never shown part of a value.
 
 One rule sorts every other case: **what depends on this value is a Score; what
 is wrong with the caller's wiring throws.** Wiring is not a fact about the
@@ -172,6 +220,18 @@ observed. A path in both is an error, not last-write-wins. An array element
 cannot be marked Unknown from JSON — mark the array, or a field of a record
 inside it.
 
+A host that holds the value itself says so, with `value` in place of `values`:
+
+```json
+{ "value": { "kind": "hi", "note": null }, "unknown": ["at"] }
+```
+
+The two differ in exactly two readings. In `value` every record is **whole**:
+a missing key is Absent, since there is nothing left to look at — so `null` is
+free to be the value null. `unknown` still lists what the host could not hand
+over (a `Date`, a `NaN`): a hole is named, never guessed at. A photo is one or
+the other; both keys together is an error.
+
 The host table is a stack. It is lent out of its cell while the host runs, so a
 refine that calls Eval again installs its own table and hands the outer one
 back.
@@ -179,11 +239,108 @@ back.
 `conformance_napi` is one host. It is a consumer, like recon — not a second
 checker and not a kernel arm.
 
+### Zod
+
+`conformance_zod` is a frontend whose source is a Zod schema. It holds two
+rules, and Zod itself is the judge of both.
+
+**Never lose a rule.** A Zod node with no data form is handed back to Zod as a
+named `Refine Value` — the last rung of the table. So every Zod schema is a
+Tiny schema; what varies is how much of it Tiny can read.
+
+**Never tighten a rule.** A data arm is only ever something the node already
+implies, and Zod stays in the conjunction unless the arms say *exactly* what
+the node says. A string, number, boolean or null is `is`; an enum is `one_of`,
+or `in` when a value is not a string; a bound or a length is `range` /
+`length`; "or null" is `any(I, is null)`; an object is `shape(record) ∧
+nested`, with `rest` when it is strict or has a catchall; a record with any
+string for its names is a Schema with no fields and a `rest`; a list is
+`shape(array) ∧ each`; a tuple is `item` for each place, then a `length` or
+`each_from` for what follows; a union is `any` of its options and `z.xor` is
+`one`; a discriminated union is `when` on its tag.
+
+A record whose names come from an enum is a strict object in disguise: one
+field for each name, there unless Zod says it may be left out, and
+`rest: [absent]`. `partialRecord` is the same with every name optional.
+
+A discriminated union is read alone when each option is its fields and nothing
+more. The tag picks one option, so `when` on the tag says all of it. An option
+that is strict, or carries a check of its own, says more than its fields; then
+Zod stays beside the `when`.
+
+A schema that contains itself — by a getter, or by `z.lazy` — is a rule used by
+name. The second time the walk meets a node it is still inside, it writes `use`
+and gives that node a place in `defs`. A getter that builds a new schema on every
+call has no node to meet again; the walk follows it 32 deep and asks Zod for the
+rest.
+
+A name may be missing exactly where Zod marks the child `optional` or
+`defaulted` — which is **not** "takes `undefined`". `z.any()` takes `undefined`
+and its key still has to be there; so does a place at the end of a tuple. Only
+the value itself, which has no key, is asked the other question: no value at
+all is `undefined`.
+
+What looks alike and is not is told apart, or left with Zod. `z.xor` is "exactly
+one option", so it is `one` and not `any`. A record with enum keys asks for every
+key, so it is fields and not `rest`. A strict object rejects a `__proto__` key
+that a record skips, so an object with that key is a hole.
+
+A node's checks are read in the order Zod runs them, **up to the first one this
+frontend cannot read**. A check may change the value (`.trim()`), and every
+check after it sees the changed one — so `.trim().max(3)` is not `length`, and
+`.max(3).trim()` is.
+
+Zod's meaning is the law here, not arithmetic. Zod counts a string's length in
+code points. Zod decides `multipleOf` with a tolerance that grows with the
+number, so past about 1e15 every number is "a multiple of 5"; Tiny's
+`multipleOf` is exact, so that check is asked of Zod and never read.
+
+A JS pattern is not a Rust pattern. The two read most patterns alike and differ
+where nothing warns you, so `pattern.mjs` rewrites each piece into something
+that says one thing in Rust, and a pattern with a piece it cannot rewrite is not
+translated at all — it is asked of Zod, never approximated.
+
+| In JS | In Rust it would be | Written as |
+|---|---|---|
+| `\d` `\w` `\s` — ASCII, and a fixed list of spaces | every Unicode digit, letter, space | the explicit class |
+| `/i` — ASCII letters | Unicode folding (`k` takes the Kelvin sign) | both cases of each ASCII letter |
+| `.test()` — a match anywhere | `matches` is the whole string | `.*` on both sides, unless `^…$` already spans it |
+| `.` `[^a]` `\D` without `u` — one UTF-16 unit, so half of "😀" | one code point | **not translated**; with `u` they are |
+| look-ahead, back-reference, `\b`, `\p{…}`, the `m` `s` `g` `y` flags | absent, or another meaning | **not translated** |
+
+A format is read where its pattern is the whole rule: email, uuid, guid, ipv4,
+cidrv4, e164, mac, the ISO date, time and datetime, and the id formats. Zod's
+url, ipv6, cidrv6, base64 and jwt run code as well, and a custom format may
+call itself anything — so a format is known by its class, never by its name.
+`startsWith`, `endsWith` and `includes` are the string, quoted; `lowercase` and
+`uppercase` are "no letter of the other case anywhere", which is the same
+sentence about units and about code points.
+
+The test for this is a fuzz: each translated pattern against the JS pattern,
+and each format against Zod, on strings built from the characters the two
+languages disagree about.
+
+A value is photographed only if the photo can be handed back unchanged. A
+`Date`, `NaN`, a key holding `undefined`, half a surrogate pair, an object with
+no prototype, a symbol key, a key named `__proto__`: each is a hole, named in
+`unseen`, never guessed at.
+
+An empty slot is legal exactly when Zod accepts `undefined` there. That is
+asked of Zod once, when the Schema is written, and becomes `any(I, absent)`.
+
+`report` has one line per node: `data`, `data + zod` or `zod`, and for the last
+two, why. Nothing is dropped without a line.
+
+The test is an oracle. For every schema and value, Zod is asked the same
+question, and three things must hold: a Fail is a value Zod rejects; no
+finding at all is a value Zod accepts; and Undecidable with no Fail is always a
+part of the value Tiny could not hold, named in `unseen`.
+
 ---
 
 ## Lift · dependence
 
-A slot **is** a Schema. Rust type gives the default region (`lift`). `when(P, S)` narrows it. `P` reads the **same** photo (any name). Nested Schema = those names under a path. Not a second checker. `shape(scalar|array)` is how the photo is stored — not `#`.
+A slot **is** a Schema. Rust type gives the default region (`lift`). `when(P, S)` narrows it. `P` reads the **same** photo (any name). Nested Schema = those names under a path. Not a second checker. `shape(scalar|array|record)` is how the photo is stored — not `#`. `nested` walks a record and each record of a list; `shape(record)` is what says "one record, not a list of them".
 
 ```text
 lift(String)                       = Single              -- one string
@@ -211,14 +368,33 @@ Tiling (when `schema.width` is set): overlap / past-end Fail. Holes are padding.
 
 ## Facts
 
-| AbsVal | Meaning |
-|---|---|
-| Known | this string |
-| Absent | we saw it missing |
-| Unknown | we saw a write we cannot read |
-| unobserved | no write — **not** Fail (`Undecidable`) |
+A photo is a label on a closed box. **γ** is what could be in the box: the real values the label stands for. This table is the meaning of every label, and nothing else is.
 
-Fail only when the tuple is **Known-illegal**. “Can be wrong” is runtime Observe / tests.
+| Label | What could be in the box |
+|---|---|
+| `Known a` | exactly `a` — a string, a number, a boolean or null |
+| `OneOf {…}` | each of these — and **each one really happens**, on some path |
+| `Unknown` | some value that **is there**; which one is not known |
+| `Absent` | not there |
+| no label (unobserved) | anything at all, **including not there** |
+| `Array` | a list, item by item |
+| `Record` | a record whose seen names match; other names may exist |
+| `Whole` | a record whose names match, and there are no others |
+
+The table gives Eval two duties and Observe one.
+
+- Eval may say **Pass** only if everything in the box is legal.
+- Eval may say **Fail** only if nothing in the box is legal — for a `OneOf`, nothing on some path.
+- Otherwise Eval says Undecidable.
+- Observe may write a label only if the real value is in its box.
+
+"Fail only Known-illegal" is the second duty. "Unknown ≠ Fail" and "Unobserved ≠ Absent" are rows of the table.
+
+**Unknown is a claim.** It says the value is there, and `absent` fails it. A write the observer could not read may have written `None`, so it gets **no label** (`Fact::Unobserved`). `Unknown` is kept for what is known to be there and not read: `Some(f())`, a `format!`, an item of a list. To forget a field is to remove its label, never to write `Unknown`.
+
+`tests/gamma.rs` holds Eval to both duties by opening every box: each rule, on each photo over a small set of values, against every real value that photo could stand for. It also checks that an exact photo always gets a verdict, and that learning more never flips one.
+
+“Can be wrong” is runtime Observe / tests.
 
 ---
 
@@ -226,7 +402,7 @@ Fail only when the tuple is **Known-illegal**. “Can be wrong” is runtime Obs
 
 Observe = **fold of updates** `M = ValueCtx → ValueCtx` (last write wins):
 
-`.put(Fact)` · `.lit` · `.absent` · `.with_wire` · `.unknown` · `.exclude`
+`.put(Fact)` · `.lit` · `.absent` · `.with_wire` · `.unknown` · `.forget` · `.exclude`
 
 Last write wins: a later `.lit` / `.absent` / … on a field drops its `exclude`. That is the ending picture. Without `rewrite` there is no old/new — `when` / `required_if` see that one photo. `#[when(P, rewrite I)]` is what opens the pair: P on **pre**, I on the write, scored **at the `=`**.
 
@@ -255,6 +431,18 @@ Unfold is **one** backend. It is **not** the camera. Layout is **not** Unfold.
 **Driver (not a new camera):** `#[derive(Schema)]` Unfolds `{crate}/src` at expand time. Fail is `compile_error!` (`cargo build`). Every rewrite of that type is a site. `#[except("why")]` mutes **that fn as a site** (reason required). Follow from other sites still enters it. `#[transition]` is an extra, per-fn stapler.
 
 **Path split:** don’t union ctxs across `if` arms. Eval each return. `else` of `kind=="hi"` **excludes** hi — `do_m` there is not the hi tuple.
+
+Eval keeps the same law. A `one_of` photo is several paths, not one value: a predicate reads **one path at a time**, wherever the field sits under `and` / `or` / `not`, in a `when` at any depth and in a rewrite's *P*. So `not(kind=="hi")` and `kind=="bye"` are the same slice of a `{hi, bye}` photo. Reading the set as one value is the union this law forbids — it skips a path that really runs. The field being scored is split the same way before any rule reads it: on `{hi, bye}`, `any(one_of(hi), one_of(bye))` passes, because hi passes its first half and bye its second.
+
+A test **narrows** the photo; it does not overwrite it. Each branch sees what was already known *and* what the test adds. `if kind == "hi"` on a photo that says bye has no `then` path; on `{hi, bye}` each value goes to its own side; on a field nobody wrote, `then` is hi and `else` excludes it. A branch whose test cannot hold is not a path.
+
+A **loop** is the same law, repeated. A trip round the body is one more path, with the standing of an `if` branch — nothing is unioned. The photos at the top of the loop are collected until a trip brings back one that was already there; then every way of leaving has been seen. A path leaves by the test failing, by `break` (to the loop it names), or by `return`. `while` and `for` have a path that skips the body; `loop` does not. This always ends while fields hold literals from the source. A loop that keeps making new photos is cut off at 32, and every field is then forgotten — never guessed at.
+
+Only the fn's last line is its return. The same line at the end of an `if` block or a loop body in the middle of the fn is just the last thing that block does, with or without its semicolon.
+
+A `match` in statement position is an `if` with more arms. Each arm is a path; a string pattern on a field narrows as a test does, and what it takes is gone for the arms below — unless a guard lets the arm decline.
+
+**What the walk cannot read, it forgets.** Skipping an unread line keeps a photo of a value that may be gone. So a line the walk does not follow is read for what it *could* write, and those fields lose their label: a place that is assigned (`m.a.b = …`, `m.a += …`), borrowed `&mut`, or has a method called on it that is not known to only read (`m.name.take()`). `&mut m` handed to code outside the file forgets every field. A macro is read as a list of expressions when it is one, and forgets every field when it is not and names the subject. This holds in a `let`, in a test, inside a closure, and on the right of a write. A fn in the same file is followed instead, also behind `?`.
 
 **Field follow (law of `=`):** a write is Observe of the RHS at that field. Tuple follow stays `helper(self)` (callee is the Schema). Slot follow walks `take().map(|m| m.foo())`, binds params to Schema fields (`message_version` is `self.message_version`), and reuses match-split on those names (`"12" => "09"`). Same file, depth 8. Unknown if we cannot name the result.
 
@@ -320,8 +508,16 @@ What the plugin has that this crate does not: spec generation, layout-file Obser
    callables live for one Eval. Value-dependent non-answers are Undecidable; wiring errors
    throw. Unknown crosses outside the value tree.
    `serde` is an optional feature: the data form crosses, the kernel gains no dependency.
+8. **Value** — a scalar has a kind (string · number · boolean · null); a record can be seen
+   **whole**, and then a missing name is Absent. `Refine Value` reads a whole Known value, and
+   is Undecidable on a photo with a hole. The host hands over `values` (an observation) or
+   `value` (the value itself).
+9. **Zod** — any Zod schema lowers. Scalars and their kinds, bounds, lengths, patterns and formats,
+   "or null", objects (open, strict, catchall), records, lists, tuples, unions (plain, tagged,
+   exactly-one) and schemas that contain themselves are data; the rest is asked of Zod as
+   a `Refine Value`; `report` says which. An oracle test holds every verdict to Zod's.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book; `Photo` for `AbsVal::Record` so a whole-record validator is one `Refine`. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
+**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. Unfold still **skips** two shapes where it should forget: a method on the subject itself that is not in the file (`m.clear_name()`), and a helper outside the file that takes the subject and hands one back (`m = strip(m)`, `let m = m.without_name()`, `strip(m)` as the last line). Their names cannot say whether they write, and forgetting on every one would also forget on `m.validate()` and `Ok(m)`. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), everything that changes the value (`default`, `transform`, `coerce`), and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting Ampere `map()`.
 
