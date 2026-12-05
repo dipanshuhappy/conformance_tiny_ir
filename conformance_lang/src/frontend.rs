@@ -22,7 +22,7 @@ use crate::ir::{
 };
 use crate::stdlib::{is, length, matches, multiple_of, one_of_atoms, range};
 
-/// Domain names a frontend may cite (`eci`, `uuid`, a recon predicate).
+/// Domain names a frontend may cite (`eci`, `uuid`, a consumer's predicate).
 ///
 /// Erased to `Invariant` at insert — the same erase the Schema boundary does.
 #[derive(Debug, Clone, Default)]

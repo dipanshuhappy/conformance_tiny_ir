@@ -87,7 +87,7 @@ impl<A: ?Sized> fmt::Debug for Refine<A> {
 #[derive(Debug, Clone)]
 pub struct Schema {
     pub name: String,
-    /// Optional fixed-width record length (TRACS-style).
+    /// Optional fixed-width record length.
     pub width: Option<usize>,
     pub fields: Vec<Field>,
     /// `#[when(P, rewrite I)]` — only these open pre/write. Empty = one photo.

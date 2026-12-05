@@ -132,7 +132,7 @@ fn unknown_refine_inside_a_rewrite_is_a_build_error_too() {
 #[test]
 fn unknown_refine_inside_nested_is_a_build_error_too() {
     let data = SchemaData {
-        name: "RReq".into(),
+        name: "Doc".into(),
         width: None,
         fields: vec![field(
             "report",

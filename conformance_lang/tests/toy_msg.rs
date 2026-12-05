@@ -5,7 +5,7 @@ use conformance_lang::{
     Schema, ValueCtx,
 };
 
-/// Domain crate (Ampere would own these). Typed `Refine<str>`; Schema erases.
+/// Domain crate (a consumer would own these). Typed `Refine<str>`; Schema erases.
 fn chars(n: usize) -> Refine<str> {
     refine(move |s| s.chars().count() == n)
 }
@@ -252,7 +252,7 @@ fn observe_fold_uses_locator_to_read() {
         width: Some(90),
         fields: vec![Field {
             name: "amount".into(),
-            locator: Locator::Wire("tracs_amount".into()),
+            locator: Locator::Wire("wire_amount".into()),
             invariants: vec![conformance_lang::at(37), conformance_lang::width(11)],
             wire: None,
         }],
@@ -260,13 +260,13 @@ fn observe_fold_uses_locator_to_read() {
         rewrites: vec![],
     };
     let ctx = observe(&schema, |f| match f.locator.key() {
-        "tracs_amount" => Fact::Wire { pos: 37, len: 11 },
+        "wire_amount" => Fact::Wire { pos: 37, len: 11 },
         _ => Fact::Unknown,
     });
     assert!(eval_schema(&schema, &ctx, None).ok());
 
     let bad = observe(&schema, |f| match f.locator.key() {
-        "tracs_amount" => Fact::Wire { pos: 37, len: 12 },
+        "wire_amount" => Fact::Wire { pos: 37, len: 12 },
         _ => Fact::Unknown,
     });
     let report = eval_schema(&schema, &bad, None);
@@ -283,7 +283,7 @@ fn geometry_at_width() {
         width: Some(90),
         fields: vec![Field {
             name: "amount".into(),
-            locator: Locator::Wire("tracs_amount".into()),
+            locator: Locator::Wire("wire_amount".into()),
             invariants: vec![at(37), width(11)],
             wire: None,
         }],
@@ -427,13 +427,13 @@ fn tiling_one_span_does_not_demand_the_rest() {
         fields: vec![
             Field {
                 name: "amount".into(),
-                locator: Locator::Wire("tracs_amount".into()),
+                locator: Locator::Wire("wire_amount".into()),
                 invariants: vec![at(37), width(11)],
                 wire: None,
             },
             Field {
                 name: "pan".into(),
-                locator: Locator::Wire("tracs_pan".into()),
+                locator: Locator::Wire("wire_pan".into()),
                 invariants: vec![],
                 wire: None,
             },

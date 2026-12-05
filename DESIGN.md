@@ -7,7 +7,7 @@ source  --Observe-->  ValueCtx  --Eval(Schema, photo)-->  Pass | Fail | Undecida
 assign  --Observe-->  (pre, write)  --Eval(Rewrite, pre, write)-->  …   // only if `rewrite`
 ```
 
-Not a `{ }` / `fn -> T` hunt. Not Lean. Not recon’s per-field phone book as the product.
+Not a `{ }` / `fn -> T` hunt. Not Lean. Not a per-field helper catalogue as the product.
 
 ---
 
@@ -17,7 +17,7 @@ Not a `{ }` / `fn -> T` hunt. Not Lean. Not recon’s per-field phone book as th
 
 | | |
 |---|---|
-| Schema | Allowed tuples (`Msg`, a TRACS line, …). Its fields, and optionally `rest`: the rule for every name it does not list |
+| Schema | Allowed tuples (`Msg`, a fixed-width record, …). Its fields, and optionally `rest`: the rule for every name it does not list |
 | Field + Locator | Coordinate; Path / Wire / Tag on the *message*, not the Rust name |
 | Invariant | A **refine** on a slot (see below). Today’s arms are values of that type. |
 | Predicate | Gates `when` (`kind == "hi"`, `cancel ∈ {09,10}`, And of those) |
@@ -130,8 +130,8 @@ Not in the kernel: `shape` as `#`, `#[len]` as UUID (wire), rustc `typeof` as *P
 
 ## Frontend
 
-A **frontend** writes a Schema from data. `#[derive(Schema)]` is one; recon's
-generated yaml is another; a runtime schema library would be a third. A frontend
+A **frontend** writes a Schema from data. `#[derive(Schema)]` is one; a
+generated YAML spec is another; a runtime schema library would be a third. A frontend
 is not a checker — it produces the one `Schema` that Eval already scores.
 
 Only `Refine` is not data. It is a live `a → Score`, so it crosses no language
@@ -245,8 +245,8 @@ The host table is a stack. It is lent out of its cell while the host runs, so a
 refine that calls Eval again installs its own table and hands the outer one
 back.
 
-`conformance_napi` is one host. It is a consumer, like recon — not a second
-checker and not a kernel arm.
+`conformance_napi` is one host. It is a consumer — not a second checker and
+not a kernel arm.
 
 ### Zod
 
@@ -394,8 +394,8 @@ lift(Single(T) | Multiple(Vec<T>)) = Single ∨ Multiple
 lift(struct with Schema)           = that Schema
 ```
 
-`challenge_cancel: Option<String>` → `Absent | Single` (never a list).  
-`authentication_method` photo is **form + code set**, not the Rust sum: 2.2 = `shape(scalar) && one_of(2.2)`; 2.3.1 = `shape(array) && one_of(full)`. `P` is `message_version`, not rustc `typeof` and not `Single` vs `Multiple`. `take().map(for_protocol)` may stay Unknown; rewrite is the map; live / fingers fill the photo.
+`cancel: Option<String>` → `Absent | Single` (never a list).  
+A versioned field's photo is **form + code set**, not the Rust sum: on an old protocol version `shape(scalar) && one_of(the old set)`; on the new one `shape(array) && one_of(full)`. `P` is the version field, not rustc `typeof` and not `Single` vs `Multiple`. `take().map(for_version)` may stay Unknown; rewrite is the map; live / fingers fill the photo.
 
 `#[enum_]` / `#[refine(path)]` / `#[refine(|x|)]` are `Refine a` on `Single` (and each of `Multiple`). Today `a` is String. `#[len]` is wire width, not a string refine.
 
@@ -404,7 +404,7 @@ each path of f  →  σ'                 -- Unfold
 walk Schema on σ'  →  Pass|Fail|…     -- Eval; when / nested = deeper walk
 ```
 
-Rewrite stays the other clock (`P` on pre, `I` on the write). AReq is the same photo with `areq.*` names when that pair exists — not a field of `RReq`.
+Rewrite stays the other clock (`P` on pre, `I` on the write). A paired message is the same photo under its own prefix (`req.*`) when the pair exists — not a field of the reply.
 
 Tiling (when `schema.width` is set): overlap / past-end Fail. Holes are padding.
 
@@ -477,9 +477,9 @@ star      round until no new photo comes back  -- a loop; cut off and widened at
 |---|---|---|
 | Fingers | tests | `.lit` / `.absent` / `.with_wire` |
 | Live | JSON / struct after a transition | values |
-| Layout | `tracs_layout.json` | `.with_wire`, or sequential `WireFragment` lowered to `.with_wire` — **not** a rewrite of spec YAML |
+| Layout | layout JSON | `.with_wire`, or sequential `WireFragment` lowered to `.with_wire` — **not** a rewrite of spec YAML |
 | Unfold | `self` / `m` rewrite + literal `if`s; follow callees with Known writes | values on **that arm** |
-| Phone book | `compute_field` → helper | per-field literals (recon-style; optional) |
+| Phone book | computed-field helpers | per-field literals (optional) |
 
 Unfold is **one** backend. It is **not** the camera. Layout is **not** Unfold.
 
@@ -520,49 +520,13 @@ A shared borrow (`log(&m)`) cannot write, whoever is called. Wrapping is not cha
 
 ---
 
-## Two products, one algebra
+## Two shapes, one algebra
 
 **JSON messages:** Schema `when` (version, cancel, channel). Observe live and/or Unfold a transition. Proptest: generate → run → eval.
 
 **Fixed-width records:** spec → Schema (`at`/`width` / domain). Layout JSON → Observe `.with_wire` → eval (+ tiling). Values = a **second** Observe.
 
-The recon **plugin** is this algebra on tape. This repo is the language; `enforce_layout!` is a driver. See below.
-
----
-
-## Recon plugin
-
-`recon/src_crates/conformance_macros` + `conformance/networks/<net>/conformance.yaml` is not a second checker. It is **Schema · Observe · Eval** with two Observe backends the language does not ship yet (layout file, phone book) and a spec→Schema pipeline (PDFs → yaml).
-
-```text
-guide / yaml     →  Schema          -- generated; never hand-edit
-refine: <name>   →  Refines         -- resolved at build; unknown = build error
-tracs_layout.json →  Observe .with_wire
-compute_field     →  Observe phone book (literals in helpers)
-tracs.yaml        →  Observe constants
-enforce_layout!   →  driver         -- cargo build; same job as #[derive(Schema)]
-#[accepted]       →  #[except]      -- reason required; stale fails
-```
-
-| Plugin check | This algebra |
-|---|---|
-| Record set | Schema names (`VOL1`, `E1`, …) |
-| Geometry | `Locator::Wire` + `at` / `width` vs layout Observe |
-| Type class (N vs A) | Refine on the slot (pad rule is domain, not a new primitive) |
-| Tiling | `schema.width`; overlap / past-end Fail; holes are padding |
-| Coverage | spec field never written = **unobserved** (latent fill), not Absent-Fail |
-| Tags / subrecords | `Locator::Tag` or nested Schema |
-| Computed values | phone-book Observe → `one_of` |
-| Configured values | Observe of yaml constants → `one_of` |
-| Bitmap bits | `refine` on the packed photo |
-| Scenario / combination | `when(P, I)` on the **same** photo (not one field’s enum) |
-| Translation (token → wire) | `rewrite` — same clock as auth `12→09` |
-| Decision oracle | `when` + accepted; human reading, not the document |
-| Staleness / grounding | not Eval — the Schema’s *source* must still re-derive |
-
-Green in recon means red is reachable (`mutate.py`). Same beauty: a check that cannot fail is not a check. Silence on the wire is not permission when the document enumerated the domain.
-
-What the plugin has that this crate does not: spec generation, layout-file Observe, phone book, citations, latent vs error, mutate. What this crate has that the plugin does not: path-split Unfold, sequential wire fragments, photo `when` + `rewrite`, default nested walk, JSON messages, `Refine a`. Port means **reuse the IR**, not copy `check.rs` check-ids.
+A consumer's checker is this algebra with its own Observe backends and drivers — never a second checker. Green must mean red is reachable: a check that cannot fail is not a check, and silence on the wire is not permission when the document enumerated the domain.
 
 ---
 
@@ -572,7 +536,7 @@ What the plugin has that this crate does not: spec generation, layout-file Obser
 2. **Unfold** — AST Observe: `self`/`m` rewrite, path split, field-follow, Unobserved ≠ Fail.
 3. **Law in sugar** — `when(P, I)` photo; `when(P, rewrite I)` edit; tiling; `refine`; `unique`; list `one_of` each.
 4. **Nested** — `AbsVal::Record`; lift walks a Schema struct (`report.code`). `#[leaf]` opts out. Sums / leaves / structs without Schema are not walked.
-5. **Recon YAML** — all legality is under generated `schemas`: locators plus `one_of` / `matches` / `defined` / `unique` / `when`, transitions as `rewrites`, and consumer predicate names as `refine`. Recon resolves those names to `Refine a`; they are not kernel arms. Layout, runtime config and Rust sources are Observe backends for the same Eval.
+5. **YAML** — all legality is under generated `schemas`: locators plus `one_of` / `matches` / `defined` / `unique` / `when`, transitions as `rewrites`, and consumer predicate names as `refine`. The consumer resolves those names to `Refine a`; they are not kernel arms. Layout, runtime config and Rust sources are Observe backends for the same Eval.
 6. **Frontend** — `SchemaData` / `InvData` / `Refines`: data lowers to `Schema`; a domain
    name resolves at build; unknown name or bad pattern is a build error, not a dropped
    invariant. `Refine` is the only arm that does not cross.
@@ -589,8 +553,8 @@ What the plugin has that this crate does not: spec generation, layout-file Obser
    exactly-one) and schemas that contain themselves are data; the rest is asked of Zod as
    a `Refine Value`; `report` says which. An oracle test holds every verdict to Zod's.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
+**Next (honest):** `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); `#[unique]`; `eq_field` (joined photo); live Observe; a language-owned layout-file reader. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
 
-Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting Ampere `map()`.
+Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting a consumer's `map()` so the walk can see it.
 
 **One line:** Schema = region; Refine = `a → Score`; lift writes the starting refine from `τ`; `when` picks a slice; Rewrite = one write; Observe = fold; Eval = filter.

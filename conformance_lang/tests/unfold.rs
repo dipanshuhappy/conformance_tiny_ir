@@ -547,7 +547,7 @@ fn assign_09_after_single_12_on_22_passes() {
 /// Table A.4 auth remap: slot follow + arg bind + match split.
 fn auth_remap_schema() -> Schema {
     Schema {
-        name: "RReq".into(),
+        name: "Req".into(),
         width: None,
         fields: vec![
             Field {
@@ -596,10 +596,10 @@ fn auth_remap_schema() -> Schema {
     }
 }
 
-fn ampere_for_protocol_src(remap_12: &str) -> String {
+fn for_protocol_src(remap_12: &str) -> String {
     format!(
         r#"
-        fn for_protocol(mut r: RReq) -> RReq {{
+        fn for_protocol(mut r: Req) -> Req {{
             if r.message_version == "2.3.1" {{
                 return r;
             }}
@@ -636,7 +636,7 @@ fn ampere_for_protocol_src(remap_12: &str) -> String {
 
 #[test]
 fn field_follow_map_for_protocol_passes() {
-    let report = eval_unfold(&auth_remap_schema(), &ampere_for_protocol_src("09")).unwrap();
+    let report = eval_unfold(&auth_remap_schema(), &for_protocol_src("09")).unwrap();
     assert!(
         report.ok(),
         "take().map(for_protocol) + None must be readable: {:?}",
@@ -646,7 +646,7 @@ fn field_follow_map_for_protocol_passes() {
 
 #[test]
 fn field_follow_map_for_protocol_wrong_lit_fails() {
-    let report = eval_unfold(&auth_remap_schema(), &ampere_for_protocol_src("07")).unwrap();
+    let report = eval_unfold(&auth_remap_schema(), &for_protocol_src("07")).unwrap();
     assert!(
         report.fails().any(|f| f.field == "authentication_method"),
         "12 → 07 must Fail rewrite: {:?}",

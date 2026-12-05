@@ -138,7 +138,7 @@ test('a record with a key literally named "unknown" is still a record', () => {
 
 test('a nested unknown path creates its parent record', () => {
   const NEST = JSON.stringify({
-    name: 'RReq',
+    name: 'Doc',
     fields: [field('report', [{ nested: { name: 'Report', fields: [field('code', [{ oneOf: ['05'] }])] } }])],
   })
   const c = new Conformance(NEST, [])
