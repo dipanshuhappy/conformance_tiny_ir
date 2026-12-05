@@ -748,14 +748,19 @@ pub fn eval_crate(
 }
 
 pub fn eval_tree(schema: &Schema, dir: &FsPath) -> Result<CheckReport, String> {
-    let mut report = CheckReport::default();
     if !dir.exists() {
-        return Ok(report);
+        return Ok(CheckReport::default());
     }
-    // One table for the crate: a call is followed into whichever file holds it.
+    eval_files(schema, &rust_files(dir)?)
+}
+
+/// Unfold these files as one crate: one table of fns, so a call is followed
+/// into whichever of them holds it. A file that is not listed is not read.
+pub fn eval_files(schema: &Schema, paths: &[PathBuf]) -> Result<CheckReport, String> {
+    let mut report = CheckReport::default();
     let mut files = Vec::new();
     let mut fns: BTreeMap<String, Vec<FnDef>> = BTreeMap::new();
-    for path in rust_files(dir)? {
+    for path in paths.iter().cloned() {
         let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file: syn::File = parse_str(&src).map_err(|e| format!("{}: {e}", path.display()))?;
         let here = collect_fns(&file, schema);

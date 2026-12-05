@@ -31,7 +31,9 @@ pub use stdlib::{
     one_of_atoms, or_absent, pred_defined, pred_eq, pred_in, range, BadStep,
     pred_not, refine, refine_on, refine_score, refine_score_on, rewrite, shape, unique, when, width,
 };
-pub use unfold::{eval_crate, eval_tree, eval_unfold, eval_unfold_named, unfold, Observation};
+pub use unfold::{
+    eval_crate, eval_files, eval_tree, eval_unfold, eval_unfold_named, unfold, Observation,
+};
 
 /// Convenience: Msg toy schema used in README / tests.
 pub fn msg_toy_schema() -> Schema {

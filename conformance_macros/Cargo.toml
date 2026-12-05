@@ -13,3 +13,4 @@ syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 conformance_lang = { path = "../conformance_lang" }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }

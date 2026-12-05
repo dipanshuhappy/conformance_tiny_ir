@@ -69,6 +69,29 @@ fn bad(mut m: Msg) -> Msg {
 }
 ```
 
+### Configure it
+
+It is on by default: any crate that uses `#[derive(Schema)]` is checked by `cargo build`, `cargo check` and `cargo test`. To change that, add this to the crate's own `Cargo.toml` (every setting is optional):
+
+```toml
+[package.metadata.conformance]
+check = "error"            # "error" (default): an illegal value fails the build
+                           # "warn": report it, and build anyway
+                           # "off": do not walk the code at all
+cannot-tell = "ignore"     # "warn": also list where the build could not decide
+paths = ["src"]            # where to walk: folders or files, from the crate root
+exclude = ["src/fixtures"] # never walk these — e.g. code that builds illegal values on purpose
+```
+
+For one run, `CONFORMANCE` overrides `check`:
+
+```bash
+CONFORMANCE=off  cargo build    # skip it
+CONFORMANCE=warn cargo build    # see everything, fail nothing
+```
+
+A change to either is picked up on the next build. A setting that cannot be read — an unknown key, a misspelled value, a folder in `paths` that does not exist — fails the build and names it; it is never quietly the default. A folder in `exclude` that does not exist is fine: it leaves out nothing. A warning reads `warning: use of deprecated constant …: conformance …`: on stable Rust that is the only way a macro can warn. `#![allow(deprecated)]` would hide it.
+
 Mute one function (tests / fixtures) with a reason. Other functions that call it are still checked.
 
 ```rust

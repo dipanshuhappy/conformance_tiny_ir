@@ -51,6 +51,19 @@ impl CheckReport {
             .join("\n")
     }
 
+    /// Every finding the walk could not decide, one per line.
+    pub fn undecided_summary(&self) -> String {
+        self.findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::Undecidable)
+            .map(|f| match &f.site {
+                Some(site) => format!("  {} @ {site}: {}", f.field, f.message),
+                None => format!("  {}: {}", f.field, f.message),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn merge(&mut self, other: CheckReport) {
         self.findings.extend(other.findings);
         self.skipped.extend(other.skipped);

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use conformance_lang::{
-    absent, at, defined, eval_crate, eval_unfold_named, one_of, or_absent, pred_eq, pred_in,
+    absent, at, defined, eval_files, eval_unfold_named, one_of, or_absent, pred_eq, pred_in,
     pred_not, rewrite, shape, when, width, Field, Form, Invariant, Locator, Predicate, Schema,
 };
 use proc_macro::TokenStream;
@@ -161,7 +161,7 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
         Ok(s) => s,
         Err(e) => return e.to_compile_error().into(),
     };
-    let (watch, fail) = crate_compile_check(&ir);
+    let (watch, fail) = crate_compile_check(&ir, name.span());
 
     TokenStream::from(quote! {
         impl #name {
@@ -349,27 +349,224 @@ fn splice_into_method(mut m: ImplItemFn, extra: proc_macro2::TokenStream) -> Tok
     quote! { #m }.into()
 }
 
-fn crate_compile_check(schema: &Schema) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+fn crate_compile_check(
+    schema: &Schema,
+    at: proc_macro2::Span,
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     let Some(root) = crate_root() else {
         return (
             quote! {},
             quote! { compile_error!("conformance: cannot find crate root"); },
         );
     };
-    let src = root.join("src");
-    let watch = watch_rs(&src);
-    let fail = match eval_crate(schema, &root) {
-        Ok(report) if report.ok() => quote! {},
-        Ok(report) => {
-            let msg = format!("conformance `{}`:\n{}", schema.name, report.fail_summary());
-            quote! { compile_error!(#msg); }
-        }
+    // The settings are inputs: a change to `Cargo.toml` or to `CONFORMANCE` is
+    // a new build, the same as a change to a source file.
+    let manifest = root.join("Cargo.toml");
+    let settings_tracked = match manifest.to_str() {
+        Some(m) => quote! {
+            #[allow(dead_code)]
+            const _: &str = include_str!(#m);
+            #[allow(dead_code)]
+            const _: Option<&str> = option_env!("CONFORMANCE");
+        },
+        None => quote! {},
+    };
+    let config = match Config::read(&root) {
+        Ok(config) => config,
         Err(e) => {
-            let msg = format!("conformance `{}`: {e}", schema.name);
-            quote! { compile_error!(#msg); }
+            let msg = format!("conformance: {e}");
+            return (settings_tracked, quote! { compile_error!(#msg); });
         }
     };
-    (watch, fail)
+    if config.check == Check::Off {
+        return (settings_tracked, quote! {});
+    }
+    let files = match config.files(&root) {
+        Ok(files) => files,
+        Err(e) => {
+            let msg = format!("conformance: {e}");
+            return (settings_tracked, quote! { compile_error!(#msg); });
+        }
+    };
+    let watch = watch_files(&files);
+    let report = match eval_files(schema, &files) {
+        Ok(report) => report,
+        Err(e) => {
+            let msg = format!("conformance `{}`: {e}", schema.name);
+            return (quote! { #settings_tracked #watch }, quote! { compile_error!(#msg); });
+        }
+    };
+    let mut out = quote! {};
+    if !report.ok() {
+        let msg = format!("conformance `{}`:\n{}", schema.name, report.fail_summary());
+        out = match config.check {
+            Check::Error => quote! { compile_error!(#msg); },
+            _ => warning(&msg, at),
+        };
+    }
+    let undecided = report.undecided_summary();
+    if config.cannot_tell == CannotTell::Warn && !undecided.is_empty() {
+        let msg = format!("conformance `{}` could not decide:\n{undecided}", schema.name);
+        let shown = warning(&msg, at);
+        out = quote! { #out #shown };
+    }
+    (quote! { #settings_tracked #watch }, out)
+}
+
+/// A warning, on stable Rust: a deprecated item, used. rustc prints the note.
+/// The use carries a span from the user's own source (the struct's name):
+/// rustc keeps quiet about lints in code that only a macro wrote.
+fn warning(msg: &str, at: proc_macro2::Span) -> proc_macro2::TokenStream {
+    let item = syn::Ident::new("conformance", at);
+    quote::quote_spanned! {at=>
+        const _: () = {
+            #[deprecated(note = #msg)]
+            #[allow(non_upper_case_globals)]
+            const #item: () = ();
+            #item
+        };
+    }
+}
+
+/// What the build does with what the walk finds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Check {
+    Error,
+    Warn,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CannotTell {
+    Ignore,
+    Warn,
+}
+
+/// `[package.metadata.conformance]`, then `CONFORMANCE`, which wins for `check`.
+/// A setting that cannot be read is an error, never quietly the default.
+#[derive(Debug)]
+struct Config {
+    check: Check,
+    cannot_tell: CannotTell,
+    paths: Vec<String>,
+    exclude: Vec<String>,
+}
+
+const SETTINGS: &str = "check, cannot-tell, paths, exclude";
+
+impl Config {
+    fn read(root: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(root.join("Cargo.toml"))
+            .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
+        let env = std::env::var("CONFORMANCE").ok().filter(|v| !v.is_empty());
+        Config::parse(&text, env.as_deref())
+    }
+
+    fn parse(manifest: &str, env: Option<&str>) -> Result<Config, String> {
+        let table: toml::Table = manifest
+            .parse()
+            .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
+        let mut config = Config {
+            check: Check::Error,
+            cannot_tell: CannotTell::Ignore,
+            paths: vec!["src".into()],
+            exclude: vec![],
+        };
+        let section = table
+            .get("package")
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("conformance"));
+        if let Some(section) = section {
+            let section = section
+                .as_table()
+                .ok_or("[package.metadata.conformance] must be a table")?;
+            for (key, value) in section {
+                let what = || format!("`{key} = {value}` in [package.metadata.conformance]");
+                match key.as_str() {
+                    "check" => {
+                        config.check = value
+                            .as_str()
+                            .and_then(check)
+                            .ok_or_else(|| format!("{}: expected \"error\", \"warn\" or \"off\"", what()))?
+                    }
+                    "cannot-tell" => {
+                        config.cannot_tell = match value.as_str() {
+                            Some("ignore") => CannotTell::Ignore,
+                            Some("warn") => CannotTell::Warn,
+                            _ => return Err(format!("{}: expected \"ignore\" or \"warn\"", what())),
+                        }
+                    }
+                    "paths" | "exclude" => {
+                        let list = value
+                            .as_array()
+                            .and_then(|xs| xs.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+                            .ok_or_else(|| format!("{}: expected a list of paths, like [\"src\"]", what()))?;
+                        if key == "paths" {
+                            config.paths = list;
+                        } else {
+                            config.exclude = list;
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown setting `{other}` in [package.metadata.conformance]; the settings are {SETTINGS}"
+                        ))
+                    }
+                }
+            }
+        }
+        if let Some(v) = env {
+            config.check =
+                check(v).ok_or_else(|| format!("CONFORMANCE={v}: expected error, warn or off"))?;
+        }
+        Ok(config)
+    }
+
+    /// The `.rs` files under `paths`, less those under `exclude`, from the crate root.
+    fn files(&self, root: &Path) -> Result<Vec<PathBuf>, String> {
+        let at = |p: &String| {
+            let full = root.join(p);
+            full.canonicalize()
+                .map_err(|_| format!("`{p}` in [package.metadata.conformance] does not exist"))
+        };
+        // A path in `exclude` that is not there leaves out nothing: walking more
+        // is never the unsafe side. A path in `paths` that is not there would
+        // quietly walk less, so it is an error.
+        let excluded: Vec<PathBuf> = self.exclude.iter().filter_map(|p| root.join(p).canonicalize().ok()).collect();
+        let mut files = Vec::new();
+        for path in self.paths.iter().map(at) {
+            let path = path?;
+            if path.is_dir() {
+                collect_rs(&path, &mut files).map_err(|e| format!("{}: {e}", path.display()))?;
+            } else {
+                files.push(path);
+            }
+        }
+        files.retain(|f| !excluded.iter().any(|x| f.starts_with(x)));
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+}
+
+fn check(v: &str) -> Option<Check> {
+    match v {
+        "error" => Some(Check::Error),
+        "warn" => Some(Check::Warn),
+        "off" => Some(Check::Off),
+        _ => None,
+    }
+}
+
+/// Every file read is an input: a change to one is a new build.
+fn watch_files(files: &[PathBuf]) -> proc_macro2::TokenStream {
+    let lits: Vec<String> = files.iter().filter_map(|p| p.to_str().map(str::to_string)).collect();
+    quote! {
+        #(
+            #[allow(dead_code)]
+            const _: &str = include_str!(#lits);
+        )*
+    }
 }
 
 fn file_compile_check(
@@ -681,24 +878,6 @@ fn watch_one(path: &Path) -> proc_macro2::TokenStream {
     quote! {
         #[allow(dead_code)]
         const _: &str = include_str!(#s);
-    }
-}
-
-fn watch_rs(dir: &Path) -> proc_macro2::TokenStream {
-    if !dir.exists() {
-        return quote! {};
-    }
-    let mut paths = Vec::new();
-    let _ = collect_rs(dir, &mut paths);
-    let lits: Vec<String> = paths
-        .into_iter()
-        .filter_map(|p| p.to_str().map(str::to_string))
-        .collect();
-    quote! {
-        #(
-            #[allow(dead_code)]
-            const _: &str = include_str!(#lits);
-        )*
     }
 }
 
