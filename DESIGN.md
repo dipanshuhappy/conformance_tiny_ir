@@ -96,7 +96,9 @@ This is `lift(struct S) → Refine (photo of S)`. A whole-record validator is on
 
 **Domain refines:** `fn eci() -> Refine<str>`. `#[refine(eci)]` is `let r: Refine<str> = eci()` (lift after Option peel) then **erase** to `Invariant` on the Schema. This slot only = `#[refine(|x|)]`, same type. Expand-time `compile_error!` only `apply`s **data** (`one_of`, `defined`, …). A domain check is runtime Eval.
 
-**Regex sugar:** `matches(pattern)` compiles `pattern` once when Schema is built and returns `Refine<str>`. Matching is against the whole string. An invalid pattern is a Schema-construction error; it never becomes `Fail`. YAML `matches:` lowers here. This is sugar, not an `Invariant` arm.
+**Regex sugar:** `matches(pattern)` compiles `pattern` once when Schema is built and returns `Refine<str>`. Matching is against the whole string. An invalid pattern is a Schema-construction error; it never becomes `Fail`. YAML `matches:` lowers here, and so does the derive's `#[matches("…")]`. This is sugar, not an `Invariant` arm.
+
+A pattern is **data**, so it is the one refine that crosses into the expand-time check: `#[matches("[0-9]{16}")]` is scored by `cargo build` on a Known string, where a `#[refine(|s| …)]` closure stays runtime-only — the macro can read a closure but cannot run it. A rule that must hold at build time is therefore written as a pattern where one can say it.
 
 **Data words.** `matches` is one of a family: a rule that is *written* as data and *built* into a refine when the Schema is. None is an `Invariant` arm.
 

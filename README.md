@@ -125,7 +125,14 @@ assert!(eval_schema(&schema, &good, None).ok());
 
 Allowed strings: `#[enum_("hi", "bye")]`.  
 `Option<T>` may be missing unless `#[required_if(...)]` says otherwise.  
-A custom string check is a closure you own:
+A whole-string pattern is checked at **build time too**, because a pattern is data:
+
+```rust
+#[matches("[0-9]{16}")]
+card_number: Option<String>,   // Payment::card("4111") is a compile error
+```
+
+A custom check that needs code is a closure you own — runtime only, since the macro can read a closure but not run it:
 
 ```rust
 #[refine(|s| s.chars().count() == 2 && s.chars().all(|c| c.is_ascii_digit()))]
@@ -138,3 +145,7 @@ Or a named function: `fn eci() -> Refine<str> { refine(|s| …) }` then `#[refin
 cargo build                 # illegal construction → compile_error
 cargo test -p conformance_lang
 ```
+
+## Replacing a test suite
+
+[`examples/payment`](examples/payment) is a crate whose validity tests are deleted: the rules live on the struct, the build is the test, and `tests/replaced.rs` proves each former test is now a compile error. What remains is behavior and the runtime boundary.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["conformance_lang", "conformance_macros", "conformance_napi"]
+members = ["conformance_lang", "conformance_macros", "conformance_napi", "examples/payment"]
 
 [workspace.package]
 version = "0.1.0"

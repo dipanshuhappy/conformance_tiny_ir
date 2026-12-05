@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use conformance_lang::{
-    absent, at, defined, eval_files, eval_unfold_named, one_of, or_absent, pred_eq, pred_in,
+    absent, at, defined, eval_files, eval_unfold_named, matches as matches_pattern, one_of,
+    or_absent, pred_eq, pred_in,
     pred_not, rewrite, shape, when, width, Field, Form, Invariant, Locator, Predicate, Schema,
 };
 use proc_macro::TokenStream;
@@ -21,7 +22,7 @@ use syn::{
 /// `#[derive(Schema)]` + field attrs generate `fn conformance_schema() -> Schema`.
 #[proc_macro_derive(
     Schema,
-    attributes(enum_, required_if, field, pos, len, shape, when, refine, nested, leaf)
+    attributes(enum_, required_if, field, pos, len, shape, when, refine, matches, nested, leaf)
 )]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -113,6 +114,25 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
                 props.push(quote_nested(&f.ty));
             } else if attr.path().is_ident("leaf") {
                 // opt out of default nested walk
+            } else if attr.path().is_ident("matches") {
+                match parse_matches_attr(attr) {
+                    Ok(pat) => {
+                        let built = quote! {
+                            ::conformance_lang::matches(#pat)
+                                .expect("the pattern was checked when the Schema expanded")
+                        };
+                        let erased = quote! {{
+                            let __r: ::conformance_lang::Refine<str> = #built;
+                            ::conformance_lang::Invariant::from(__r)
+                        }};
+                        if is_option_ty(&f.ty) {
+                            props.push(quote! { ::conformance_lang::or_absent(#erased) });
+                        } else {
+                            props.push(erased);
+                        }
+                    }
+                    Err(e) => return e.to_compile_error().into(),
+                }
             } else if attr.path().is_ident("refine") {
                 match parse_refine_attr(attr) {
                     Ok(sugar) => {
@@ -269,6 +289,15 @@ fn effect_claim(which: &str, args: TokenStream, item: TokenStream) -> TokenStrea
             quote! { #item #err }.into()
         }
     }
+}
+
+/// `#[matches("pattern")]` — the whole string, compiled when the Schema is
+/// built. A pattern is data, so this one refine is also scored at expand time.
+fn parse_matches_attr(attr: &Attribute) -> syn::Result<String> {
+    let lit: LitStr = attr.parse_args().map_err(|_| {
+        syn::Error::new_spanned(attr, "#[matches(\"pattern\")] needs one string pattern")
+    })?;
+    Ok(lit.value())
 }
 
 fn parse_except_message(args: TokenStream) -> syn::Result<String> {
@@ -741,6 +770,20 @@ fn schema_from_fields(name: &str, fields: &FieldsNamed) -> syn::Result<Schema> {
                 });
             } else if attr.path().is_ident("required_if") {
                 invariants.push(when(required_if_pred_ir(attr)?, defined()));
+            } else if attr.path().is_ident("matches") {
+                let pat = parse_matches_attr(attr)?;
+                let refine = matches_pattern(&pat).map_err(|e| {
+                    syn::Error::new_spanned(
+                        attr,
+                        format!("#[matches({pat:?})] on `{fname}` is not a pattern: {e}"),
+                    )
+                })?;
+                let inv = Invariant::from(refine);
+                invariants.push(if is_option_ty(&f.ty) {
+                    or_absent(inv)
+                } else {
+                    inv
+                });
             } else if attr.path().is_ident("when") {
                 match parse_when_attr(attr, &fname)? {
                     WhenSugar::Rewrite { pred, then } => {

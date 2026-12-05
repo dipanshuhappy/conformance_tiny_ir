@@ -186,3 +186,35 @@ fn a_setting_that_cannot_be_read_fails_the_build_and_names_it() {
     let b = p.build(Some("loud"));
     assert!(!b.ok && b.stderr.contains("CONFORMANCE") && b.stderr.contains("loud"), "{}", b.stderr);
 }
+
+/// `#[matches("…")]` is a pattern, and a pattern is data: it is scored at
+/// `cargo build`, unlike a `#[refine(|s| …)]` closure, which the macro can
+/// only read. A pattern that does not compile is a build error naming the
+/// field — never a dropped rule.
+#[test]
+fn a_matches_pattern_is_build_checked_and_a_bad_one_names_its_field() {
+    let code = r#"use conformance_macros::Schema;
+#[derive(Schema)]
+pub struct Code {
+    #[matches("[0-9]{2}")]
+    pub code: String,
+}
+pub fn bad(mut c: Code) -> Code { c.code = "7".into(); c }
+fn main() {}
+"#;
+    let p = Probe::new("cfg_matches", "", &[("src/main.rs", code)]);
+    let b = p.build(None);
+    assert!(!b.ok, "a Known string outside the pattern fails the build");
+    assert!(b.stderr.contains(r#"`code` = "7""#), "{}", b.stderr);
+
+    let good = code.replace(r#""7""#, r#""07""#);
+    let p = Probe::new("cfg_matches_ok", "", &[("src/main.rs", &good)]);
+    let b = p.build(None);
+    assert!(b.ok, "{}", b.stderr);
+
+    let broken = code.replace("[0-9]{2}", "[");
+    let p = Probe::new("cfg_matches_bad", "", &[("src/main.rs", &broken)]);
+    let b = p.build(None);
+    assert!(!b.ok);
+    assert!(b.stderr.contains("not a pattern") && b.stderr.contains("`code`"), "{}", b.stderr);
+}
