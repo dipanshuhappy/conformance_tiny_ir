@@ -416,6 +416,17 @@ evaluated separately.
 
 `observe(schema, read)` folds `schema.fields`. `read` uses **locators**; Eval still names Schema fields. `M` does not depend on Schema.
 
+**Observe, composed.** A step takes one photo and gives one photo per path: `S → [S]`. The walk is three ways of putting steps together, and nothing else (`step.rs`):
+
+```text
+unit      change nothing, one path
+then      each path that goes on is run through the next step; one that returned or jumped stays
+or        both, as separate paths              -- an `if`, the arms of a `match`: path split
+star      round until no new photo comes back  -- a loop; cut off and widened at a cap
+```
+
+`then` is the bind of a list monad, and `tests/step.rs` holds it to the laws: `unit` changes nothing on either side, grouping does not matter, and `then` runs the same on each branch of an `or`. A step a host supplies — a transform, a trace hook — is one more `S → [S]`; it is not an Invariant and not a kind of Eval.
+
 **Walk ⊂ Observe.** A walk is one way to emit `M`s. Layout JSON and live values are Observe with **no** AST walk.
 
 | Backend | Source | Emits |

@@ -91,7 +91,11 @@ known. It may never sharpen a real field.
   is not a step. Unfold would have to emit calls as steps too.
 - A first real rule. The skill says: no law, no code.
 
-### Design sketch: the trace as a monad, in Observe (agreed direction, not built)
+### Design sketch: the trace as a monad, in Observe (core built; hooks not yet)
+
+**Built:** `step.rs` has `unit` / `then` / `or` / `star`, the walker is rebuilt
+on them, and `tests/step.rs` checks the laws. What is not built is a host or
+consumer supplying its own step (a hook); that still waits for a first rule.
 
 **Decided:** it lives in Observe. No Invariant arm, no new Eval.
 

@@ -10,6 +10,7 @@ mod frontend;
 mod ir;
 mod observe;
 mod stdlib;
+pub mod step;
 mod unfold;
 
 pub use absval::{

@@ -17,6 +17,7 @@ use syn::{
 use crate::absval::{AbsVal, Atom};
 use crate::ir::{Schema, ValueCtx};
 use crate::observe::Fact;
+use crate::step::{or, star, then, unit, Flow, Trip};
 use crate::{eval_rewrites, eval_schema, CheckReport, Finding, Skip};
 
 const FOLLOW_DEPTH: usize = 8;
@@ -103,6 +104,23 @@ enum Trips<'e> {
     Maybe,
     /// `loop`: the body always runs. Only `break` or `return` leaves.
     Always,
+}
+
+/// A path goes on to the next line until it returns or jumps.
+impl Flow for Path {
+    fn goes_on(&self) -> bool {
+        !self.done && self.jump.is_none()
+    }
+}
+
+/// When two photos at the top of a loop are the same: the same values, and the
+/// same findings on the way there, in any order.
+struct TopKey(ValueCtx, Vec<Finding>);
+
+impl PartialEq for TopKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && same_findings(&self.1, &other.1)
+    }
 }
 
 impl Path {
@@ -747,27 +765,24 @@ impl Engine<'_> {
         let Some((head, tail)) = stmts.split_first() else {
             return vec![Path::at(ctx, label, false)];
         };
-        let continue_with = |paths: Vec<Path>| -> Vec<Path> {
-            paths
+        // The rest of the block, on each path the first line leaves going on.
+        // A path keeps the findings it made on the way.
+        let rest = |p: Path| -> Vec<Path> {
+            if tail.is_empty() {
+                return unit(p);
+            }
+            let prior = p.rewrites;
+            self.exec_seq(tail, p.ctx, p.label, ends_fn)
                 .into_iter()
-                .flat_map(|p| {
-                    if p.done || p.jump.is_some() || tail.is_empty() {
-                        vec![p]
-                    } else {
-                        let prior = p.rewrites;
-                        self.exec_seq(tail, p.ctx, p.label, ends_fn)
-                            .into_iter()
-                            .map(|mut kid| {
-                                let mut rewrites = prior.clone();
-                                rewrites.merge(std::mem::take(&mut kid.rewrites));
-                                kid.rewrites = rewrites;
-                                kid
-                            })
-                            .collect()
-                    }
+                .map(|mut kid| {
+                    let mut rewrites = prior.clone();
+                    rewrites.merge(std::mem::take(&mut kid.rewrites));
+                    kid.rewrites = rewrites;
+                    kid
                 })
                 .collect()
         };
+        let continue_with = |paths: Vec<Path>| then(paths, rest);
 
         match head {
             Stmt::Expr(expr, semi) => {
@@ -817,26 +832,23 @@ impl Engine<'_> {
         // The test itself may write (`if let Some(n) = m.name.take()`).
         let ctx = self.unread(&i.cond, ctx);
         let (thens, elses) = self.cond_paths(&i.cond, ctx, &label);
-        let mut then_ps: Vec<Path> = thens
-            .into_iter()
-            .flat_map(|(c, l)| self.exec_block(&i.then_branch, c, l, as_return))
-            .collect();
-        let mut else_ps: Vec<Path> = match &i.else_branch {
-            Some((_, e)) => elses
-                .into_iter()
-                .flat_map(|(c, l)| self.exec_expr(e, c, l, as_return))
-                .collect(),
-            None => elses
-                .into_iter()
-                .map(|(ctx, label)| Path::at(ctx, label, false))
-                .collect(),
+        let entered = |side: Vec<(ValueCtx, String)>| -> Vec<Path> {
+            side.into_iter().map(|(c, l)| Path::at(c, l, false)).collect()
         };
+        let then_ps = then(entered(thens), |p| {
+            self.exec_block(&i.then_branch, p.ctx, p.label, as_return)
+        });
+        let else_ps = match &i.else_branch {
+            Some((_, e)) => then(entered(elses), |p| self.exec_expr(e, p.ctx, p.label, as_return)),
+            None => entered(elses),
+        };
+        let mut both = or(then_ps, else_ps);
         if as_return {
-            for p in then_ps.iter_mut().chain(else_ps.iter_mut()) {
+            for p in &mut both {
                 p.done = true;
             }
         }
-        then_ps.into_iter().chain(else_ps).collect()
+        both
     }
 
     fn exec_expr(&self, expr: &Expr, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
@@ -949,7 +961,7 @@ impl Engine<'_> {
             if let Some((_, guard)) = &arm.guard {
                 ctx = self.unread(guard, ctx);
             }
-            out.extend(self.exec_expr(&arm.body, ctx, format!("{label}.arm{i}"), as_return));
+            out = or(out, self.exec_expr(&arm.body, ctx, format!("{label}.arm{i}"), as_return));
         }
         out
     }
@@ -970,34 +982,9 @@ impl Engine<'_> {
         ends_fn: bool,
     ) -> Vec<Path> {
         let inside = format!("{label}.loop");
-        let mut seen: Vec<(ValueCtx, Vec<Finding>)> = Vec::new();
-        let mut tops = vec![Path::at(ctx, label, false)];
-        let mut out = Vec::new();
-
-        while let Some(top) = tops.pop() {
-            // A photo is new if it was not here before — or if it was, but this
-            // way round found something the other did not.
-            if seen
-                .iter()
-                .any(|(photo, found)| *photo == top.ctx && same_findings(found, &top.rewrites.findings))
-            {
-                continue;
-            }
-            if seen.len() == LOOP_PHOTOS {
-                // Still new photos, and no end in sight. What the rest of the
-                // loop writes is not known; forget, and keep what was found.
-                let mut rewrites = top.rewrites;
-                for unrun in tops.drain(..) {
-                    add_new(&mut rewrites, unrun.rewrites);
-                }
-                out.push(Path {
-                    rewrites,
-                    ..Path::at(self.forget_all(top.ctx), inside.clone(), false)
-                });
-                break;
-            }
-            seen.push((top.ctx.clone(), top.rewrites.findings.clone()));
-
+        // One trip from a photo at the top: the paths that leave, and the
+        // paths that come back round.
+        let trip = |top: Path| -> Vec<Trip<Path>> {
             let (stay, leave) = match trips {
                 Trips::While(cond) => {
                     self.cond_paths(cond, self.unread(cond, top.ctx.clone()), &top.label)
@@ -1008,33 +995,49 @@ impl Engine<'_> {
                 ),
                 Trips::Always => (vec![(top.ctx.clone(), String::new())], vec![]),
             };
+            let mut next = Vec::new();
             for (ctx, _) in leave {
-                out.push(Path {
+                next.push(Trip::Out(Path {
                     rewrites: top.rewrites.clone(),
                     ..Path::at(ctx, top.label.clone(), false)
-                });
+                }));
             }
             for (ctx, _) in stay {
                 for mut p in self.exec_seq(&body.stmts, ctx, inside.clone(), false) {
                     let mut rewrites = top.rewrites.clone();
                     add_new(&mut rewrites, std::mem::take(&mut p.rewrites));
                     p.rewrites = rewrites;
-                    match p.jump.take() {
+                    next.push(match p.jump.take() {
                         Some(jump) if !jump.is_for(&name) => {
                             // It names a loop further out. Carry it there.
                             p.jump = Some(jump);
-                            out.push(p);
+                            Trip::Out(p)
                         }
-                        Some(Jump::Break(_)) => out.push(p),
-                        None if p.done => out.push(p),
+                        Some(Jump::Break(_)) => Trip::Out(p),
+                        None if p.done => Trip::Out(p),
                         Some(Jump::Continue(_)) | None => {
                             p.label = inside.clone();
-                            tops.push(p);
+                            Trip::Again(p)
                         }
-                    }
+                    });
                 }
             }
-        }
+            next
+        };
+        // Still new photos, and no end in sight: what the rest of the loop
+        // writes is not known. Forget, and keep what was found.
+        let widen = |top: Path, waiting: Vec<Path>| -> Path {
+            let mut rewrites = top.rewrites;
+            for unrun in waiting {
+                add_new(&mut rewrites, unrun.rewrites);
+            }
+            Path {
+                rewrites,
+                ..Path::at(self.forget_all(top.ctx), inside.clone(), false)
+            }
+        };
+        let key = |p: &Path| TopKey(p.ctx.clone(), p.rewrites.findings.clone());
+        let mut out = star(Path::at(ctx, label, false), key, trip, LOOP_PHOTOS, widen);
 
         if ends_fn {
             for p in out.iter_mut().filter(|p| p.jump.is_none()) {
