@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use conformance_lang::build::{CannotTell, Check, Config};
 use conformance_lang::{
     absent, at, defined, eval_files, eval_unfold_named, matches as matches_pattern, one_of,
     or_absent, pred_eq, pred_in,
@@ -42,6 +43,7 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
 
     let mut field_tokens = Vec::new();
     let mut rewrite_tokens = Vec::new();
+    let mut photo_tokens = Vec::new();
     for f in &fields.named {
         let fname = f.ident.as_ref().unwrap().to_string();
         let mut props = Vec::new();
@@ -166,6 +168,9 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
         if !leaf && !nested_explicit && should_nest(&f.ty) {
             props.push(quote_nested(&f.ty));
         }
+        let ident = f.ident.as_ref().unwrap();
+        let shot = photo_expr(&f.ty, quote! { (&self.#ident) }, leaf);
+        photo_tokens.push(quote! { __ctx = __ctx.seen(#fname, #shot); });
         let locator_name = field_locator(&f.attrs).unwrap_or_else(|| fname.clone());
         field_tokens.push(quote! {
             ::conformance_lang::Field {
@@ -194,10 +199,83 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
                     rewrites: vec![#(#rewrite_tokens),*],
                 }
             }
+
+            /// Observe of a value in hand: every field written, and the photo
+            /// is whole. A field the derive cannot read is Unknown — there,
+            /// not known — never skipped.
+            pub fn conformance_photo(&self) -> ::conformance_lang::ValueCtx {
+                let mut __ctx = ::conformance_lang::ValueCtx::default();
+                __ctx.whole = true;
+                #(#photo_tokens)*
+                __ctx
+            }
+
+            /// The runtime half, in one line: the same rules, on this value.
+            pub fn conformance_check(&self) -> ::conformance_lang::CheckReport {
+                ::conformance_lang::eval_schema(
+                    &Self::conformance_schema(),
+                    &self.conformance_photo(),
+                    ::core::option::Option::None,
+                )
+            }
         }
         #watch
         #fail
     })
+}
+
+/// The `T` of `Wrap<T>`, when `ty` is exactly that wrapper.
+fn generic_inner_ty<'t>(ty: &'t Type, wrapper: &str) -> Option<&'t Type> {
+    let Type::Path(p) = ty else { return None };
+    let seg = p.path.segments.last()?;
+    if seg.ident != wrapper {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(a) = &seg.arguments else {
+        return None;
+    };
+    match a.args.first()? {
+        syn::GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+/// How a borrowed field becomes a photo value. `access` is an expression of
+/// type `&T`. What has no reading here is Unknown: the value is there, and
+/// saying less is always legal — a skip would say Absent, which is more.
+fn photo_expr(ty: &Type, access: proc_macro2::TokenStream, leaf: bool) -> proc_macro2::TokenStream {
+    const NUMBERS: &[&str] = &[
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64",
+    ];
+    let name = type_last_ident(ty);
+    if let Some(inner) = generic_inner_ty(ty, "Option") {
+        let some = photo_expr(inner, quote! { __v }, leaf);
+        return quote! {
+            match #access {
+                ::core::option::Option::Some(__v) => #some,
+                ::core::option::Option::None => ::conformance_lang::AbsVal::Absent,
+            }
+        };
+    }
+    if let Some(inner) = generic_inner_ty(ty, "Vec") {
+        let item = photo_expr(inner, quote! { __v }, leaf);
+        return quote! {
+            ::conformance_lang::AbsVal::Array(#access.iter().map(|__v| #item).collect())
+        };
+    }
+    match name.as_deref() {
+        Some("String") => quote! {
+            ::conformance_lang::AbsVal::known(::core::clone::Clone::clone(#access))
+        },
+        Some("bool") => quote! { ::conformance_lang::AbsVal::bool(*#access) },
+        Some(n) if NUMBERS.contains(&n) => {
+            quote! { ::conformance_lang::AbsVal::num(*#access as f64) }
+        }
+        _ if !leaf && should_nest(ty) => quote! {
+            ::conformance_lang::AbsVal::Whole(#access.conformance_photo().values)
+        },
+        _ => quote! { ::conformance_lang::AbsVal::Unknown },
+    }
 }
 
 /// Unfold this transition at **expand time**. Fail is `compile_error!`.
@@ -457,135 +535,6 @@ fn warning(msg: &str, at: proc_macro2::Span) -> proc_macro2::TokenStream {
     }
 }
 
-/// What the build does with what the walk finds.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Check {
-    Error,
-    Warn,
-    Off,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum CannotTell {
-    Ignore,
-    Warn,
-}
-
-/// `[package.metadata.conformance]`, then `CONFORMANCE`, which wins for `check`.
-/// A setting that cannot be read is an error, never quietly the default.
-#[derive(Debug)]
-struct Config {
-    check: Check,
-    cannot_tell: CannotTell,
-    paths: Vec<String>,
-    exclude: Vec<String>,
-}
-
-const SETTINGS: &str = "check, cannot-tell, paths, exclude";
-
-impl Config {
-    fn read(root: &Path) -> Result<Config, String> {
-        let text = std::fs::read_to_string(root.join("Cargo.toml"))
-            .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
-        let env = std::env::var("CONFORMANCE").ok().filter(|v| !v.is_empty());
-        Config::parse(&text, env.as_deref())
-    }
-
-    fn parse(manifest: &str, env: Option<&str>) -> Result<Config, String> {
-        let table: toml::Table = manifest
-            .parse()
-            .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
-        let mut config = Config {
-            check: Check::Error,
-            cannot_tell: CannotTell::Ignore,
-            paths: vec!["src".into()],
-            exclude: vec![],
-        };
-        let section = table
-            .get("package")
-            .and_then(|p| p.get("metadata"))
-            .and_then(|m| m.get("conformance"));
-        if let Some(section) = section {
-            let section = section
-                .as_table()
-                .ok_or("[package.metadata.conformance] must be a table")?;
-            for (key, value) in section {
-                let what = || format!("`{key} = {value}` in [package.metadata.conformance]");
-                match key.as_str() {
-                    "check" => {
-                        config.check = value
-                            .as_str()
-                            .and_then(check)
-                            .ok_or_else(|| format!("{}: expected \"error\", \"warn\" or \"off\"", what()))?
-                    }
-                    "cannot-tell" => {
-                        config.cannot_tell = match value.as_str() {
-                            Some("ignore") => CannotTell::Ignore,
-                            Some("warn") => CannotTell::Warn,
-                            _ => return Err(format!("{}: expected \"ignore\" or \"warn\"", what())),
-                        }
-                    }
-                    "paths" | "exclude" => {
-                        let list = value
-                            .as_array()
-                            .and_then(|xs| xs.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
-                            .ok_or_else(|| format!("{}: expected a list of paths, like [\"src\"]", what()))?;
-                        if key == "paths" {
-                            config.paths = list;
-                        } else {
-                            config.exclude = list;
-                        }
-                    }
-                    other => {
-                        return Err(format!(
-                            "unknown setting `{other}` in [package.metadata.conformance]; the settings are {SETTINGS}"
-                        ))
-                    }
-                }
-            }
-        }
-        if let Some(v) = env {
-            config.check =
-                check(v).ok_or_else(|| format!("CONFORMANCE={v}: expected error, warn or off"))?;
-        }
-        Ok(config)
-    }
-
-    /// The `.rs` files under `paths`, less those under `exclude`, from the crate root.
-    fn files(&self, root: &Path) -> Result<Vec<PathBuf>, String> {
-        let at = |p: &String| {
-            let full = root.join(p);
-            full.canonicalize()
-                .map_err(|_| format!("`{p}` in [package.metadata.conformance] does not exist"))
-        };
-        // A path in `exclude` that is not there leaves out nothing: walking more
-        // is never the unsafe side. A path in `paths` that is not there would
-        // quietly walk less, so it is an error.
-        let excluded: Vec<PathBuf> = self.exclude.iter().filter_map(|p| root.join(p).canonicalize().ok()).collect();
-        let mut files = Vec::new();
-        for path in self.paths.iter().map(at) {
-            let path = path?;
-            if path.is_dir() {
-                collect_rs(&path, &mut files).map_err(|e| format!("{}: {e}", path.display()))?;
-            } else {
-                files.push(path);
-            }
-        }
-        files.retain(|f| !excluded.iter().any(|x| f.starts_with(x)));
-        files.sort();
-        files.dedup();
-        Ok(files)
-    }
-}
-
-fn check(v: &str) -> Option<Check> {
-    match v {
-        "error" => Some(Check::Error),
-        "warn" => Some(Check::Warn),
-        "off" => Some(Check::Off),
-        _ => None,
-    }
-}
 
 /// Every file read is an input: a change to one is a new build.
 fn watch_files(files: &[PathBuf]) -> proc_macro2::TokenStream {

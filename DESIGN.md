@@ -241,6 +241,10 @@ free to be the value null. `unknown` still lists what the host could not hand
 over (a `Date`, a `NaN`): a hole is named, never guessed at. A photo is one or
 the other; both keys together is an error.
 
+The kernel reads this contract itself: `ValueCtx::from_json` (feature
+`serde`) is the one home of the law, and the napi host delegates to it — the
+same shapes, the same errors, one place to be wrong.
+
 The host table is a stack. It is lent out of its cell while the host runs, so a
 refine that calls Eval again installs its own table and hands the outer one
 back.
@@ -485,6 +489,24 @@ Unfold is **one** backend. It is **not** the camera. Layout is **not** Unfold.
 
 **Driver (not a new camera):** `#[derive(Schema)]` Unfolds `{crate}/src` at expand time. Fail is `compile_error!` (`cargo build`). Every rewrite of that type is a site. `#[except("why")]` mutes **that fn as a site** (reason required). Follow from other sites still enters it. `#[transition]` is an extra, per-fn stapler.
 
+**A live value is seen whole.** The derive also writes the Observe for a value
+in hand: `conformance_photo(&self)` writes every field — a kind for each
+scalar, `Absent` for a `None`, a nested Schema struct as `Whole` — and marks
+the photo whole. A field it cannot read is Unknown: there, not known, never
+skipped, because a skip in a whole photo would say Absent, which is more than
+is known. `conformance_check(&self)` is Eval on that photo: the runtime half
+in one line.
+
+**A consumer's build is a driver too.** The derive runs where the struct is
+defined, so a downstream crate building an illegal value is invisible to it.
+The consumer closes that itself, with one line in its `build.rs`:
+`conformance_lang::build::check(&plib::Pay::conformance_schema())` (feature
+`build`). There the schema is a **value**, so closure refines run — the
+downstream check scores what expand time can only skip. Its findings fail the
+build or become native `cargo:warning`s, every file read and `CONFORMANCE` are
+declared inputs, and the same settings law governs both drivers, from the
+consumer's own `Cargo.toml`.
+
 What the build does with a finding is the crate's setting, not the law: `[package.metadata.conformance]` in its `Cargo.toml` — `check` (error · warn · off), `cannot-tell` (ignore · warn), `paths`, `exclude` — and `CONFORMANCE`, which overrides `check` for one run. Both are build inputs, tracked like the source files. A setting that cannot be read fails the build; it is wiring, not a fact about a value. A warning is a deprecated item, used with a span from the user's source: rustc hides lints in code only a macro wrote.
 
 **Where a value is built.** A site is a fn that takes a value of the Schema's type and changes it — and every place one is **made**, in any fn. A struct literal (`Msg { … }`, or `Self { … }` in its own `impl`) is photographed from what is written in it. `let m = …` of one, or of `Msg::default()`, is followed with `m` as the subject to the end of its block. A constructor — a fn that returns one and takes none — is followed into, with its parameters bound to the arguments, so `Msg::new("hi", None)` is the photo `kind = hi, name = absent`. A literal a site already scores (what a fn that takes a `Msg` returns, or what is assigned to a value being followed) is not scored twice. `#[except]` mutes what a fn builds too.
@@ -553,7 +575,7 @@ A consumer's checker is this algebra with its own Observe backends and drivers �
    exactly-one) and schemas that contain themselves are data; the rest is asked of Zod as
    a `Refine Value`; `report` says which. An oracle test holds every verdict to Zod's.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); `#[unique]`; `eq_field` (joined photo); live Observe; a language-owned layout-file reader. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
+**Next (honest):** `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); `#[unique]`; `eq_field` (joined photo); a language-owned layout-file reader. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting a consumer's `map()` so the walk can see it.
 

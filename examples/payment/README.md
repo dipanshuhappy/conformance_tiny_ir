@@ -29,10 +29,10 @@ What a schema cannot absorb stays, in [`tests/behavior.rs`](tests/behavior.rs):
   not exist at build time, so one `eval_schema` line checks it with the same
   rules, and one smoke test covers that wiring.
 
-Two honest limits. The build reads values, not code: a card number from a
-variable is "can't tell", not an error — set `cannot-tell = "warn"` in
+One honest limit stays: the build reads values, not code. A card number from
+a variable is "can't tell", not an error — set `cannot-tell = "warn"` in
 `Cargo.toml` to print that list, which is exactly the tests still worth
-writing. And the check runs where the struct is defined: a *downstream*
-crate building an illegal `Payment` is not checked at its build, so a type
-whose rules matter there should be constructed through this crate's own
-constructors.
+writing. The other limit closed: a *downstream* crate checks itself with one
+line in its own `build.rs` —
+`conformance_lang::build::check(&payment_demo::Payment::conformance_schema())`
+— where the schema is a value, so even closure refines run.

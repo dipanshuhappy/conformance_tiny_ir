@@ -6,11 +6,14 @@ license.workspace = true
 description = "Tiny conformance IR: Schema / Field / Invariant / Predicate / Compose / Eval"
 
 [features]
-serde = ["dep:serde"]
+serde = ["dep:serde", "dep:serde_json"]
+build = ["dep:toml"]
 
 [dependencies]
 regex = "1"
 serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"], optional = true }
 thiserror = "1"
 syn = { version = "2", features = ["full", "visit"] }
 

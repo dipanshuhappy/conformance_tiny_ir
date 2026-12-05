@@ -11,15 +11,12 @@
 extern crate napi_derive;
 
 use std::cell::RefCell;
-use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
 
 use conformance_lang::{
-    eval_schema, fail, pass, refine_score, refine_score_on, undecidable, AbsVal, Atom,
-    FindingKind, Refines, Schema, SchemaData, Score, Value as Known, ValueCtx,
+    eval_schema, fail, pass, refine_score, refine_score_on, undecidable, Atom, FindingKind,
+    Refines, Schema, SchemaData, Score, Value as Known, ValueCtx,
 };
 use napi::{Env, JsFunction, JsObject, JsUnknown, Result, ValueType};
-use serde_json::{Map, Value};
 
 fn reason(msg: impl Into<String>) -> napi::Error {
     napi::Error::from_reason(msg.into())
@@ -188,140 +185,11 @@ fn said(answer: JsUnknown) -> Option<Said> {
     }
 }
 
-/// The two ways a host can hand over a photo. They differ in exactly two
-/// readings, and in nothing else.
-#[derive(Clone, Copy, PartialEq)]
-enum Seen {
-    /// `values`: an observation. A missing key was not looked at, and `null`
-    /// is the fact "this is Absent".
-    Observed,
-    /// `value`: the value itself. Nothing is unobserved, so a missing key is
-    /// Absent — and `null` is free to be the value null.
-    Whole,
-}
-
-/// JSON → one photo value, consuming the parsed tree (strings move, not copy).
-/// No markers: an object is always a record.
-fn abs(v: Value, seen: Seen) -> AbsVal {
-    match v {
-        Value::String(s) => AbsVal::Known(Atom::Str(s)),
-        // serde_json holds no NaN or infinity, so every number has an f64.
-        Value::Number(n) => n.as_f64().map_or(AbsVal::Unknown, AbsVal::num),
-        Value::Bool(b) => AbsVal::bool(b),
-        Value::Null if seen == Seen::Whole => AbsVal::Known(Atom::Null),
-        Value::Null => AbsVal::Absent,
-        Value::Array(xs) => AbsVal::Array(xs.into_iter().map(|x| abs(x, seen)).collect()),
-        Value::Object(m) => {
-            let members = m.into_iter().map(|(k, v)| (k, abs(v, seen))).collect();
-            match seen {
-                Seen::Observed => AbsVal::Record(members),
-                Seen::Whole => AbsVal::Whole(members),
-            }
-        }
-    }
-}
-
-/// Mark one path Unknown. Unknown is a fact about the *observation*, so it
-/// lives outside the value tree and cannot collide with a real key.
-fn set_unknown(
-    values: &mut BTreeMap<String, AbsVal>,
-    path: &str,
-) -> std::result::Result<(), String> {
-    let conflict = || format!("`{path}` is listed both as a value and as unknown");
-    let mut segs = path.split('.');
-    let head = segs
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or("empty unknown path")?;
-    let rest: Vec<&str> = segs.collect();
-    let Some((leaf, mids)) = rest.split_last() else {
-        return match values.entry(head.into()) {
-            Entry::Vacant(e) => {
-                e.insert(AbsVal::Unknown);
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(conflict()),
-        };
-    };
-    // The write under this path was observed, so its parent Record exists.
-    let mut cur = values
-        .entry(head.into())
-        .or_insert_with(|| AbsVal::Record(BTreeMap::new()));
-    for seg in mids {
-        cur = match cur {
-            AbsVal::Record(m) | AbsVal::Whole(m) => m
-                .entry((*seg).into())
-                .or_insert_with(|| AbsVal::Record(BTreeMap::new())),
-            AbsVal::Array(xs) => seg
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| xs.get_mut(i))
-                .ok_or_else(|| format!("`{path}`: no element `{seg}`"))?,
-            _ => return Err(format!("`{path}`: `{seg}` is under a value, not a record")),
-        };
-    }
-    match cur {
-        AbsVal::Record(m) | AbsVal::Whole(m) => match m.entry((*leaf).into()) {
-            Entry::Vacant(e) => {
-                e.insert(AbsVal::Unknown);
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(conflict()),
-        },
-        AbsVal::Array(_) => Err(format!(
-            "`{path}`: an array element already has a value in `values`; mark the whole array, or a field of a record inside it"
-        )),
-        _ => Err(format!("`{path}`: parent is a value, not a record")),
-    }
-}
-
-/// `{ "values": {…}, "unknown": ["path", …] }` — an observation; or
-/// `{ "value": {…}, "unknown": ["path", …] }` — the whole value, less the parts
-/// the host could not hand over. Any other top-level key is an error: a photo
-/// in the wrong shape would otherwise read as all-unobserved and score green.
+/// `{ "values": … }` or `{ "value": … }`, with `unknown` paths — the one
+/// photo contract, read by the kernel (`ValueCtx::from_json`). A photo in the
+/// wrong shape throws: read as all-unobserved it would score green.
 fn photo(json: &str) -> Result<ValueCtx> {
-    let Value::Object(mut top) =
-        serde_json::from_str(json).map_err(|e| reason(format!("photo is not JSON: {e}")))?
-    else {
-        return Err(reason("photo must be an object"));
-    };
-    let (values, seen) = match (top.remove("values"), top.remove("value")) {
-        (Some(_), Some(_)) => {
-            return Err(reason(
-                "photo has both `values` and `value`; it is an observation or a whole value, not both",
-            ))
-        }
-        (None, None) => (Map::new(), Seen::Observed),
-        (Some(Value::Object(m)), None) => (m, Seen::Observed),
-        (None, Some(Value::Object(m))) => (m, Seen::Whole),
-        (Some(_), None) => return Err(reason("photo `values` must be an object")),
-        (None, Some(_)) => return Err(reason("photo `value` must be an object")),
-    };
-    let unknown = match top.remove("unknown") {
-        None => Vec::new(),
-        Some(Value::Array(xs)) => xs,
-        Some(_) => return Err(reason("photo `unknown` must be an array of paths")),
-    };
-    if let Some(stray) = top.keys().next() {
-        return Err(reason(format!(
-            "photo has key `{stray}`; expected only `values` or `value`, and `unknown`"
-        )));
-    }
-
-    let mut ctx = ValueCtx {
-        whole: seen == Seen::Whole,
-        ..ValueCtx::default()
-    };
-    for (field, v) in values {
-        ctx.values.insert(field, abs(v, seen));
-    }
-    for path in unknown {
-        let Value::String(path) = path else {
-            return Err(reason("photo `unknown` entries must be strings"));
-        };
-        set_unknown(&mut ctx.values, &path).map_err(reason)?;
-    }
-    Ok(ctx)
+    ValueCtx::from_json(json).map_err(reason)
 }
 
 #[napi(object)]

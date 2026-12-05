@@ -9,6 +9,10 @@ mod check;
 mod frontend;
 mod ir;
 mod observe;
+#[cfg(feature = "serde")]
+mod photo;
+#[cfg(feature = "build")]
+pub mod build;
 mod stdlib;
 pub mod step;
 mod unfold;
