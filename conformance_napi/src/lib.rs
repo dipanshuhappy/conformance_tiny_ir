@@ -135,17 +135,56 @@ fn call_host(id: usize, value: Arg<'_>) -> Score {
         Ok(v) => v,
         Err(e) => return undecidable(format!("host refine threw: {e}")),
     };
-    // A host that answers `undefined` has not said Fail. Coercing here is
-    // how Unknown silently becomes Fail, so require a real boolean.
+    // The answer is a Score: `true`, `false`, or the same with its reason —
+    // `{ fail: "why" }` / `{ undecidable: "why" }`. Nothing else is read as
+    // one. A host that answers `undefined` has not said Fail: coercing here is
+    // how Unknown silently becomes Fail.
     match returned.get_type() {
-        Ok(ValueType::Boolean) => {}
-        Ok(other) => return undecidable(format!("host refine answered {other:?}, not a boolean")),
-        Err(e) => return undecidable(format!("host refine answer unreadable: {e}")),
-    }
-    match returned.coerce_to_bool().and_then(|b| b.get_value()) {
-        Ok(true) => pass(),
-        Ok(false) => fail(format!("= {value:?}")),
+        Ok(ValueType::Boolean) => match returned.coerce_to_bool().and_then(|b| b.get_value()) {
+            Ok(true) => pass(),
+            Ok(false) => fail(format!("= {value:?}")),
+            Err(e) => undecidable(format!("host refine answer unreadable: {e}")),
+        },
+        Ok(ValueType::Object) => match said(returned) {
+            Some(Said::Fail(why)) => fail(format!("= {value:?}: {why}")),
+            Some(Said::Undecidable(why)) => undecidable(why),
+            None => undecidable(
+                "host refine answered an object that is not { fail: \"why\" } or { undecidable: \"why\" }",
+            ),
+        },
+        Ok(other) => undecidable(format!("host refine answered {other:?}, not a boolean")),
         Err(e) => undecidable(format!("host refine answer unreadable: {e}")),
+    }
+}
+
+/// A host's answer with its reason.
+enum Said {
+    Fail(String),
+    Undecidable(String),
+}
+
+/// `{ fail: "why" }` or `{ undecidable: "why" }`: exactly one of the two, with
+/// a reason that says something. Anything else is not an answer.
+fn said(answer: JsUnknown) -> Option<Said> {
+    let object = answer.coerce_to_object().ok()?;
+    if object.is_array().ok()? {
+        return None;
+    }
+    let reason = |key: &str| -> Option<Option<String>> {
+        if !object.has_named_property(key).ok()? {
+            return Some(None);
+        }
+        let v: JsUnknown = object.get_named_property(key).ok()?;
+        if v.get_type().ok()? != ValueType::String {
+            return None;
+        }
+        let text = v.coerce_to_string().ok()?.into_utf8().ok()?.as_str().ok()?.to_string();
+        (!text.trim().is_empty()).then_some(Some(text))
+    };
+    match (reason("fail")?, reason("undecidable")?) {
+        (Some(why), None) => Some(Said::Fail(why)),
+        (None, Some(why)) => Some(Said::Undecidable(why)),
+        _ => None,
     }
 }
 

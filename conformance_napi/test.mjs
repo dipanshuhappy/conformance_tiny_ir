@@ -40,6 +40,24 @@ test('a host answering undefined is Undecidable, not Fail', () => {
   assert.deepEqual(kinds(r), ['undecidable'], 'undefined must not coerce to false')
 })
 
+test('a host may say why: { fail } is a Fail with its reason, { undecidable } is not a verdict', () => {
+  const c = new Conformance(AUTH, ['eci'])
+  const no = c.eval(photo({ eci: '7' }), { eci: () => ({ fail: 'the bank has no such eci' }) })
+  assert.deepEqual(kinds(no), ['fail'])
+  assert.match(no.findings[0].message, /= "7": the bank has no such eci/, 'the value, and the reason')
+  const down = c.eval(photo({ eci: '7' }), { eci: () => ({ undecidable: 'the bank is down' }) })
+  assert.deepEqual(kinds(down), ['undecidable'])
+  assert.match(down.findings[0].message, /the bank is down/)
+})
+
+test('an answer that is not a boolean, { fail } or { undecidable } is never a Fail', () => {
+  const c = new Conformance(AUTH, ['eci'])
+  for (const answer of [{ fail: 5 }, { fail: '' }, { fail: '   ' }, { reason: 'x' }, { fail: 'x', undecidable: 'y' }, [], 'no', 0, null]) {
+    const r = c.eval(photo({ eci: '7' }), { eci: () => answer })
+    assert.deepEqual(kinds(r), ['undecidable'], `${JSON.stringify(answer)} must not become a Fail`)
+  }
+})
+
 // ---- the caller's wiring: throws, never a silent green
 
 test('no impls object when the schema cites a name throws', () => {

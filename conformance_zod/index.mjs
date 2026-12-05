@@ -440,11 +440,23 @@ const schemaData = (path, fields, rest) => ({
   ...(rest ? { rest } : {}),
 })
 
+/** Why Zod rejected a value, in Zod's own words, with where inside it. */
+function zodSays(error) {
+  const issues = error.issues.map((issue) => {
+    const where = issue.path.map(String).join('.')
+    return where ? `at ${where}: ${issue.message}` : issue.message
+  })
+  return `Zod: ${issues.join('; ') || 'rejected'}`
+}
+
 /** The rule Tiny cannot read, handed back to the one who can. */
 function zod(node, path, cx) {
   const name = `zod:${shown(path)}#${cx.names.length}`
   cx.names.push(name)
-  cx.impls[name] = (value) => node.safeParse(value).success
+  cx.impls[name] = (value) => {
+    const r = node.safeParse(value)
+    return r.success || { fail: zodSays(r.error) }
+  }
   return { refine: name }
 }
 

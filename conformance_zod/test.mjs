@@ -582,6 +582,28 @@ test('Observe, run by Zod, gives what Zod gives on a value seen whole', () => {
   console.log(`       ${compared} outputs of Observe, run by Zod, equal to Zod's`)
 })
 
+// ---- a rule left with Zod says Zod's reason
+
+test('a rule left with Zod fails with what Zod says', () => {
+  const reason = (schema, value) => {
+    const fail = fromZod(schema).check(value).findings.find((f) => f.kind === 'fail')
+    assert.ok(fail, `${schema._zod.def.type} on ${JSON.stringify(value)} should fail`)
+    return fail.message
+  }
+  assert.match(reason(z.url(), 'not a url'), /Zod: Invalid URL/)
+  const fits = z.object({ name: z.string(), max: z.number() }).refine((m) => m.name.length <= m.max, { message: 'name must fit in max' })
+  assert.match(reason(fits, { name: 'Ada', max: 2 }), /Zod: name must fit in max/)
+  assert.match(reason(z.number().multipleOf(5), 7), /Zod: Invalid number: must be a multiple of 5/)
+  // inside the value Zod was handed, it names where
+  const keyed = z.record(z.string().min(2), z.number())
+  assert.match(reason(keyed, { bb: 'x' }), /Zod: at bb: Invalid input: expected number, received string/)
+  // every message is Zod's own, word for word
+  for (const [schema, value] of [[z.url(), 'x'], [fits, { name: 'Ada', max: 2 }], [z.ipv6(), '1.2.3.4']]) {
+    const zodSays = schema.safeParse(value).error.issues[0].message
+    assert.ok(reason(schema, value).includes(zodSays), zodSays)
+  }
+})
+
 // ---- step 4: never lose a rule.
 
 test('the refines Zod\'s own JSON Schema export drops are kept', () => {

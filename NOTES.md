@@ -265,7 +265,7 @@ loop one; it is not new.)
 - "Zero trips" is a path for `for` and `while` (decided by analogy with `if
   go()`; not confirmed with you). For `for _ in 0..3` it is a path that cannot
   run — the loop's `if true`.
-- Is option 1 enough for Ampere and recon? How often do they assign a Schema
+- Was a fixpoint needed, or would option 1 have been enough? How often does real code assign a Schema
   field inside a loop at all?
 - Should the "may" set be a new photo arm, or can it be Unknown plus `excluded`?
 - `loop` runs at least once; `while` and `for` may run zero times. Is knowing
@@ -401,7 +401,7 @@ photo    Known "hi"                   -- what this site wrote
 
 ### Open question for when we return
 
-- For Ampere and recon, which Schema rules could move into Rust types, and
+- For a given use, which Schema rules could move into Rust types, and
   which truly need Tiny?
 
 ## Unfold skips what it cannot read
@@ -439,12 +439,12 @@ A read still forgets nothing: `log(&m)`, `println!("{}", m.kind)`,
 | `strip(m)` as the fn's last line | same |
 
 Forgetting on all of these is correct, and would turn many decided answers into
-"can't tell" in Ampere and recon: every out-of-file method on the message would
+"can't tell" in real code: every out-of-file method on the message would
 wipe the photo.
 
 ### Still open
 
-- How many calls on a Schema value in Ampere and recon go outside the crate?
+- How many calls on a Schema value in real code go outside the crate?
   Those are forgotten on, and nobody can annotate them. Not measured yet.
 - `&self` is taken to not write. A message type with a `Cell` or `RefCell`
   inside breaks that, and must say so with `#[writes]`.

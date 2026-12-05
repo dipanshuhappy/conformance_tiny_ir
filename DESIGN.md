@@ -199,8 +199,15 @@ time to Eval.
 | an implementation that is not callable | no | throw |
 | a photo in the wrong shape | no | throw |
 | the host threw for this value | yes | Undecidable |
-| the host answered a non-boolean for this value | yes | Undecidable |
+| the host answered `{ undecidable: "why" }` | yes | Undecidable, with its reason |
+| the host answered anything else that is not a boolean | yes | Undecidable |
 | the host answered `false` | yes | Fail |
+| the host answered `{ fail: "why" }` | yes | Fail, with its reason |
+
+A refine is `a → Score`, and a Score carries its reason; `true` / `false`
+is the sugar for a host that has none to give. `{ fail }` and `{ undecidable }`
+are read only when the object has exactly one of the two keys and its reason is
+a string that says something — a malformed answer is still not a Fail.
 
 Coercing that non-boolean is exactly how Unknown becomes Fail. Refuse it. The
 promise is checked both ways: a name the Schema cites but the host did not
@@ -362,7 +369,9 @@ absent)`. A key is the other question, above: Zod's own word on whether it may
 be missing.
 
 `report` has one line per node: `data`, `data + zod` or `zod`, and for the last
-two, why. Nothing is dropped without a line.
+two, why. Nothing is dropped without a line. A rule left with Zod fails with
+what Zod says — its own message, and where inside the value (`Zod: at bb:
+Invalid input: expected number, received string`) — handed over as `{ fail }`.
 
 The test is an oracle. For every schema and value, Zod is asked the same
 question, and three things must hold: a Fail is a value Zod rejects; no
@@ -570,7 +579,7 @@ What the plugin has that this crate does not: spec generation, layout-file Obser
    exactly-one) and schemas that contain themselves are data; the rest is asked of Zod as
    a `Refine Value`; `report` says which. An oracle test holds every verdict to Zod's.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens in Ampere and recon is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
+**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting Ampere `map()`.
 
