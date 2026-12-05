@@ -51,6 +51,8 @@ struct FnDef {
     said: Option<Said>,
     /// A body the walk may follow. A trait method with no default has none.
     has_body: bool,
+    /// It returns a value of the Schema's type.
+    returns_schema: bool,
 }
 
 /// How a fn takes the subject: the signature's word on whether it can write.
@@ -354,6 +356,34 @@ fn called(expr: &Expr) -> &Expr {
     }
 }
 
+/// Whether an expression hands the subject, whole and by value, to a call.
+/// A borrow (`&m`) is not a move; neither is what a closure does later.
+struct Moves<'a> {
+    subject: &'a str,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for Moves<'_> {
+    fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+        self.found |= c.args.iter().any(|arg| bare(arg, self.subject));
+        syn::visit::visit_expr_call(self, c);
+    }
+    fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+        self.found |= m.args.iter().any(|arg| bare(arg, self.subject));
+        syn::visit::visit_expr_method_call(self, m);
+    }
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+}
+
+/// The subject itself, not borrowed and not a part of it.
+fn bare(expr: &Expr, subject: &str) -> bool {
+    match expr {
+        Expr::Paren(p) => bare(&p.expr, subject),
+        Expr::Path(p) => p.path.is_ident(subject),
+        _ => false,
+    }
+}
+
 /// Add the findings that are not there yet. Going round a loop again finds the
 /// same thing again; one path reports it once.
 fn add_new(into: &mut CheckReport, more: CheckReport) {
@@ -382,6 +412,10 @@ struct Engine<'a> {
     fns: &'a BTreeMap<String, Vec<FnDef>>,
     subject: &'a str,
     depth: usize,
+    /// Inside a followed constructor: what each parameter was given.
+    vals: BTreeMap<String, Fact>,
+    /// Inside `impl` of the Schema's type, where `Self { … }` builds one.
+    self_is_schema: bool,
 }
 
 /// Parse `source`, observe every fn that rewrites a value of `schema`'s type.
@@ -421,10 +455,241 @@ fn unfold_sites(
             fns,
             subject: &def.subject,
             depth: 0,
+            vals: BTreeMap::new(),
+            self_is_schema: def.impl_ty.as_deref() == Some(schema.name.as_str()),
         };
         out.extend(engine.run(def));
     }
+    // Every place a value of the Schema's type is built, in any fn.
+    for def in sites.values().flatten() {
+        if def.has_body && def.except.is_none() {
+            let mut builds = Builds {
+                schema,
+                fns,
+                def,
+                out: Vec::new(),
+            };
+            builds.block(&def.block, true);
+            out.extend(builds.out);
+        }
+    }
     (out, skipped)
+}
+
+/// Where a value of the Schema's type is made, in one fn, and what it is.
+///
+/// A struct literal is photographed from what is written in it. `let m = …`
+/// of one is followed with `m` as the subject to the end of its block. A
+/// constructor is followed into, with its parameters bound to the arguments.
+/// A literal that a site already scores — the ending of a fn that takes a
+/// `Msg`, or what is assigned to a value being followed — is not scored twice.
+struct Builds<'a> {
+    schema: &'a Schema,
+    fns: &'a BTreeMap<String, Vec<FnDef>>,
+    def: &'a FnDef,
+    out: Vec<Observation>,
+}
+
+impl<'a> Builds<'a> {
+    fn engine<'s>(&'s self, subject: &'s str) -> Engine<'s> {
+        Engine {
+            schema: self.schema,
+            fns: self.fns,
+            subject,
+            depth: 0,
+            vals: BTreeMap::new(),
+            self_is_schema: self.self_is_schema(),
+        }
+    }
+
+    fn self_is_schema(&self) -> bool {
+        self.def.impl_ty.as_deref() == Some(self.schema.name.as_str())
+    }
+
+    /// This expression makes a new value of the Schema's type.
+    fn builds(&self, expr: &Expr, typed: bool) -> bool {
+        let expr = called(expr);
+        match expr {
+            Expr::Struct(s) => self.is_schema_path(&s.path),
+            Expr::Call(c) if is_default(expr) => {
+                typed
+                    || matches!(&*c.func, Expr::Path(p)
+                        if p.qself.as_ref().is_some_and(|q| type_last_ident(&q.ty).as_deref() == Some(self.schema.name.as_str()))
+                            || p.path.segments.iter().any(|s| self.names_schema(&s.ident.to_string())))
+            }
+            Expr::Call(c) => path_last(&c.func).is_some_and(|name| find_ctor(self.fns, &name).is_some()),
+            _ => false,
+        }
+    }
+
+    fn names_schema(&self, ident: &str) -> bool {
+        ident == self.schema.name || (ident == "Self" && self.self_is_schema())
+    }
+
+    fn is_schema_path(&self, path: &syn::Path) -> bool {
+        path.segments.last().is_some_and(|s| self.names_schema(&s.ident.to_string()))
+    }
+
+    /// A value made here, not bound: score it as it is made.
+    fn standalone(&mut self, expr: &Expr) {
+        let label = format!("{}.built", self.def.name);
+        let found: Vec<Observation> = self
+            .engine("__value")
+            .apply_value(expr, ValueCtx::default())
+            .into_iter()
+            .map(|p| Observation {
+                label: label.clone(),
+                ctx: p.ctx,
+                rewrites: p.rewrites,
+            })
+            .collect();
+        self.out.extend(found);
+    }
+
+    /// `tail`: this block's value is what the fn returns.
+    fn block(&mut self, block: &Block, tail: bool) {
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let last = i + 1 == block.stmts.len();
+            match stmt {
+                Stmt::Local(local) => {
+                    if let (Some((name, typed)), Some(init)) = (bound_name(local, self.schema), &local.init) {
+                        let followed_already = self.def.is_tuple && name == self.def.subject;
+                        if self.builds(&init.expr, typed) && !followed_already {
+                            let label = format!("{}.let {name}", self.def.name);
+                            let found: Vec<Observation> = self
+                                .engine(&name)
+                                .exec_seq(&block.stmts[i..], ValueCtx::default(), label, tail)
+                                .into_iter()
+                                .map(|p| Observation {
+                                    label: p.label,
+                                    ctx: p.ctx,
+                                    rewrites: p.rewrites,
+                                })
+                                .collect();
+                            self.out.extend(found);
+                            continue;
+                        }
+                    }
+                    if let Some(init) = &local.init {
+                        self.expr(&init.expr, false);
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.expr(diverge, false);
+                        }
+                    }
+                }
+                Stmt::Expr(expr, semi) => self.expr(expr, tail && last && semi.is_none()),
+                Stmt::Macro(m) => self.mac(&m.mac),
+                Stmt::Item(_) => {}
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr, tail: bool) {
+        // In a fn that takes a value of the Schema's type, what it returns is
+        // that site's ending photo: scored there.
+        let scored_by_site = self.def.is_tuple && tail;
+        match expr {
+            Expr::Struct(s) if self.is_schema_path(&s.path) => {
+                if !scored_by_site {
+                    self.standalone(expr);
+                }
+                for field in &s.fields {
+                    self.expr(&field.expr, false);
+                }
+            }
+            Expr::Call(c) if self.builds(expr, false) => {
+                if !scored_by_site {
+                    self.standalone(expr);
+                }
+                for arg in &c.args {
+                    self.expr(arg, false);
+                }
+            }
+            Expr::Return(r) => {
+                if let Some(value) = &r.expr {
+                    self.expr(value, true);
+                }
+            }
+            Expr::If(i) => {
+                self.expr(&i.cond, false);
+                self.block(&i.then_branch, tail);
+                if let Some((_, other)) = &i.else_branch {
+                    self.expr(other, tail);
+                }
+            }
+            Expr::Match(m) => {
+                self.expr(&m.expr, false);
+                for arm in &m.arms {
+                    if let Some((_, guard)) = &arm.guard {
+                        self.expr(guard, false);
+                    }
+                    self.expr(&arm.body, tail);
+                }
+            }
+            Expr::Block(b) => self.block(&b.block, tail),
+            Expr::Paren(p) => self.expr(&p.expr, tail),
+            // What is assigned to a value is scored by whichever walk follows it.
+            Expr::Assign(a) => {
+                if !self.builds(&a.right, false) {
+                    self.expr(&a.right, false);
+                }
+            }
+            Expr::Closure(c) => self.expr(&c.body, false),
+            Expr::Macro(m) => self.mac(&m.mac),
+            _ => {
+                let mut kids = Kids(self);
+                syn::visit::visit_expr(&mut kids, expr);
+            }
+        }
+    }
+
+    fn mac(&mut self, mac: &syn::Macro) {
+        let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+        if let Ok(args) = parser.parse2(mac.tokens.clone()) {
+            for arg in &args {
+                self.expr(arg, false);
+            }
+        }
+    }
+}
+
+/// The expressions directly inside one: each is scanned in turn.
+struct Kids<'b, 'a>(&'b mut Builds<'a>);
+
+impl<'ast> Visit<'ast> for Kids<'_, '_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        self.0.expr(expr, false);
+    }
+    fn visit_block(&mut self, block: &'ast Block) {
+        self.0.block(block, false);
+    }
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.0.mac(mac);
+    }
+}
+
+/// `let m = …` or `let m: Msg = …`: the name, and whether its type is written as the Schema's.
+fn bound_name(local: &syn::Local, schema: &Schema) -> Option<(String, bool)> {
+    match &local.pat {
+        Pat::Ident(id) => Some((id.ident.to_string(), false)),
+        Pat::Type(t) => {
+            let Pat::Ident(id) = &*t.pat else { return None };
+            let typed = type_last_ident(&t.ty).as_deref() == Some(schema.name.as_str());
+            Some((id.ident.to_string(), typed))
+        }
+        _ => None,
+    }
+}
+
+/// The one fn that makes a value of the Schema's type from its arguments: it
+/// returns one and takes none. Two under a name are not followed.
+fn find_ctor<'a>(fns: &'a BTreeMap<String, Vec<FnDef>>, name: &str) -> Option<&'a FnDef> {
+    let mut made = fns
+        .get(name)?
+        .iter()
+        .filter(|d| d.has_body && d.returns_schema && d.takes.is_none());
+    let one = made.next()?;
+    made.next().is_none().then_some(one)
 }
 
 pub fn eval_unfold(schema: &Schema, source: &str) -> Result<CheckReport, String> {
@@ -550,14 +815,7 @@ fn collect_fns(file: &syn::File, schema: &Schema) -> BTreeMap<String, Vec<FnDef>
     for item in &file.items {
         match item {
             Item::Fn(f) => {
-                let def = fn_from_parts(
-                    f.sig.ident.to_string(),
-                    &f.sig.inputs,
-                    &f.block,
-                    &f.attrs,
-                    None,
-                    schema,
-                );
+                let def = fn_from_parts(&f.sig, &f.block, &f.attrs, None, schema);
                 fns.entry(def.name.clone()).or_default().push(def);
             }
             Item::Impl(im) => collect_impl(&mut fns, im, schema),
@@ -568,14 +826,8 @@ fn collect_fns(file: &syn::File, schema: &Schema) -> BTreeMap<String, Vec<FnDef>
                         brace_token: Default::default(),
                         stmts: vec![],
                     };
-                    let mut def = fn_from_parts(
-                        m.sig.ident.to_string(),
-                        &m.sig.inputs,
-                        m.default.as_ref().unwrap_or(&empty),
-                        &m.attrs,
-                        None,
-                        schema,
-                    );
+                    let mut def =
+                        fn_from_parts(&m.sig, m.default.as_ref().unwrap_or(&empty), &m.attrs, None, schema);
                     // A trait's own body is not the one an impl runs.
                     def.has_body = false;
                     def.is_tuple = false;
@@ -592,26 +844,28 @@ fn collect_impl(fns: &mut BTreeMap<String, Vec<FnDef>>, im: &ItemImpl, schema: &
     let impl_ty = type_last_ident(&im.self_ty);
     for item in &im.items {
         let ImplItem::Fn(m) = item else { continue };
-        let def = fn_from_parts(
-            m.sig.ident.to_string(),
-            &m.sig.inputs,
-            &m.block,
-            &m.attrs,
-            impl_ty.as_deref(),
-            schema,
-        );
+        let def = fn_from_parts(&m.sig, &m.block, &m.attrs, impl_ty.as_deref(), schema);
         fns.entry(def.name.clone()).or_default().push(def);
     }
 }
 
 fn fn_from_parts(
-    name: String,
-    inputs: &Punctuated<FnArg, Token![,]>,
+    sig: &syn::Signature,
     block: &Block,
     attrs: &[Attribute],
     impl_ty: Option<&str>,
     schema: &Schema,
 ) -> FnDef {
+    let name = sig.ident.to_string();
+    let inputs = &sig.inputs;
+    let returns_schema = match &sig.output {
+        syn::ReturnType::Type(_, ty) => match type_last_ident(ty).as_deref() {
+            Some("Self") => impl_ty == Some(schema.name.as_str()),
+            Some(t) => t == schema.name,
+            None => false,
+        },
+        syn::ReturnType::Default => false,
+    };
     let except = except_reason(attrs);
     let said = said(attrs);
     let mut subject = String::new();
@@ -663,6 +917,7 @@ fn fn_from_parts(
         takes,
         said,
         has_body: true,
+        returns_schema,
     }
 }
 
@@ -811,6 +1066,9 @@ impl Engine<'_> {
         let paths = if matches!(pat, Pat::Ident(id) if id.ident == self.subject) {
             // The subject itself is bound: every path the right-hand side takes.
             self.apply_value(&init.expr, ctx)
+        } else if self.moves_away(&init.expr) {
+            // `let r = send(m);`: it leaves here, as it is now.
+            return vec![Path::at(ctx, label, true)];
         } else {
             // Something else is bound, but getting it may write the subject.
             match self.try_follow(called(&init.expr), ctx.clone()) {
@@ -911,6 +1169,10 @@ impl Engine<'_> {
                 ps
             }
             _ => {
+                // Handed away whole: it leaves here, as it is now.
+                if !as_return && self.moves_away(expr) {
+                    return vec![Path::at(ctx, label, true)];
+                }
                 let mut ps = self.apply_value(expr, ctx);
                 for p in &mut ps {
                     p.label = label.clone();
@@ -921,6 +1183,26 @@ impl Engine<'_> {
                 ps
             }
         }
+    }
+
+    /// The subject is moved into a call the walk does not follow (`send(m)`,
+    /// `drop(m)`, `v.push(m)`): it leaves this fn, and cannot be used after.
+    /// So what leaves is the photo just before — scored as an ending, not
+    /// forgotten. A call that is followed says what happens itself.
+    fn moves_away(&self, expr: &Expr) -> bool {
+        let followed = called_name(called(expr)).is_some_and(|name| {
+            (find_tuple(self.fns, &name).is_some() && call_touches_subject(called(expr), self.subject))
+                || find_ctor(self.fns, &name).is_some()
+        });
+        if followed {
+            return false;
+        }
+        let mut moves = Moves {
+            subject: self.subject,
+            found: false,
+        };
+        moves.visit_expr(expr);
+        moves.found
     }
 
     /// A `match` in statement position: an `if` with more arms. Each arm is a
@@ -1096,7 +1378,7 @@ impl Engine<'_> {
         if let Expr::Struct(s) = expr {
             return vec![Path::at(self.apply_struct(s, ctx), String::new(), false)];
         }
-        if let Some(ps) = self.try_follow(expr, ctx.clone()) {
+        if let Some(ps) = self.try_follow(expr, ctx.clone()).or_else(|| self.follow_ctor(expr)) {
             return ps
                 .into_iter()
                 .map(|mut p| {
@@ -1108,6 +1390,45 @@ impl Engine<'_> {
         vec![Path::at(self.unread(whole, ctx), String::new(), false)]
     }
 
+    /// `Msg::new("hi", None)`: follow the constructor, with each parameter
+    /// bound to what it was given. What it returns is a new value: the photo
+    /// starts from nothing known.
+    fn follow_ctor(&self, expr: &Expr) -> Option<Vec<Path>> {
+        if self.depth >= FOLLOW_DEPTH {
+            return None;
+        }
+        let Expr::Call(c) = expr else { return None };
+        let def = find_ctor(self.fns, &path_last(&c.func)?)?;
+        if def.params.len() != c.args.len() {
+            return None;
+        }
+        let vals = def
+            .params
+            .iter()
+            .cloned()
+            .zip(c.args.iter().map(|arg| fact_with(arg, &self.vals)))
+            .collect();
+        // What it returns is the value it binds and builds, or what its last line builds.
+        let subject = def
+            .block
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Local(local) => bound_name(local, self.schema).map(|(name, _)| name),
+                _ => None,
+            })
+            .unwrap_or_else(|| "__value".into());
+        let inner = Engine {
+            schema: self.schema,
+            fns: self.fns,
+            subject: &subject,
+            depth: self.depth + 1,
+            vals,
+            self_is_schema: def.impl_ty.as_deref() == Some(self.schema.name.as_str()),
+        };
+        Some(inner.exec_block(&def.block, ValueCtx::default(), def.name.clone(), true))
+    }
+
     /// A write is Observe of the RHS at this field (slot follow).
     fn observe_write(&self, field: &str, expr: &Expr, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
         Slot {
@@ -1117,6 +1438,7 @@ impl Engine<'_> {
             binds: BTreeMap::new(),
             tuple_subject: Some(self.subject),
             depth: self.depth,
+            vals: &self.vals,
         }
         .observe(expr, ctx)
     }
@@ -1135,6 +1457,8 @@ impl Engine<'_> {
             fns: self.fns,
             subject: &def.subject,
             depth: self.depth + 1,
+            vals: BTreeMap::new(),
+            self_is_schema: def.impl_ty.as_deref() == Some(self.schema.name.as_str()),
         };
         Some(inner.exec_block(&def.block, ctx, def.name.clone(), true))
     }
@@ -1164,8 +1488,13 @@ impl Engine<'_> {
         let Some(seg) = s.path.segments.last() else {
             return ctx;
         };
-        if seg.ident != self.schema.name {
+        if seg.ident != self.schema.name && !(seg.ident == "Self" && self.self_is_schema) {
             return ctx;
+        }
+        // A struct literal is a new value. Only `..m`, from the subject itself,
+        // keeps what was known of the names it does not list.
+        if !s.rest.as_ref().is_some_and(|base| is_subject(base, self.subject)) {
+            ctx = self.forget_all(ctx);
         }
         for field in &s.fields {
             let Member::Named(id) = &field.member else {
@@ -1173,7 +1502,7 @@ impl Engine<'_> {
             };
             let name = id.to_string();
             if self.has_field(&name) {
-                ctx = ctx.put(&name, fact_of(&field.expr));
+                ctx = ctx.put(&name, fact_with(&field.expr, &self.vals));
             }
         }
         ctx
@@ -1225,6 +1554,8 @@ struct Slot<'a> {
     binds: BTreeMap<String, String>,
     tuple_subject: Option<&'a str>,
     depth: usize,
+    /// What a parameter of a followed constructor was given.
+    vals: &'a BTreeMap<String, Fact>,
 }
 
 impl Slot<'_> {
@@ -1240,6 +1571,7 @@ impl Slot<'_> {
                 binds,
                 tuple_subject: self.tuple_subject,
                 depth: self.depth,
+                vals: self.vals,
             }
             .observe(body, ctx);
         }
@@ -1266,7 +1598,7 @@ impl Slot<'_> {
                 if let Some(f) = resolve_field(expr, self.tuple_subject, &self.binds) {
                     return vec![(ctx.clone(), fact_of_ctx(&ctx, &f))];
                 }
-                vec![(ctx, fact_of(expr))]
+                vec![(ctx, fact_with(expr, self.vals))]
             }
         }
     }
@@ -1359,6 +1691,7 @@ impl Slot<'_> {
                         binds,
                         tuple_subject: self.tuple_subject,
                         depth: self.depth,
+                        vals: self.vals,
                     }
                     .observe(&arm.body, pre),
                 );
@@ -1397,6 +1730,7 @@ impl Slot<'_> {
                 binds,
                 tuple_subject: None,
                 depth: self.depth + 1,
+                vals: self.vals,
             }
             .observe_block(&def.block, ctx),
         )
@@ -1865,6 +2199,22 @@ fn pat_str_lits(pat: &Pat) -> Option<Vec<String>> {
         },
         _ => None,
     }
+}
+
+/// `fact_of`, where a name may be a parameter with a known value.
+fn fact_with(expr: &Expr, vals: &BTreeMap<String, Fact>) -> Fact {
+    let peeled = peel(expr);
+    if let Expr::Path(p) = peeled {
+        if let Some(fact) = p.path.get_ident().and_then(|id| vals.get(&id.to_string())) {
+            return fact.clone();
+        }
+    }
+    if let Expr::Call(c) = peeled {
+        if matches!(path_last(&c.func).as_deref(), Some("Some" | "Single" | "Multiple")) && !vals.is_empty() {
+            return there(c.args.first().map(|a| fact_with(a, vals)).unwrap_or(Fact::Unknown));
+        }
+    }
+    fact_of(expr)
 }
 
 fn fact_of(expr: &Expr) -> Fact {

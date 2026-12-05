@@ -1222,3 +1222,132 @@ fn two_helpers_with_one_name_are_not_followed() {
     assert!(from_build.iter().all(|f| f.kind != FindingKind::Fail), "neither body is known to run: {from_build:?}");
     assert!(from_build.iter().any(|f| f.field == "name" && f.kind == FindingKind::Undecidable));
 }
+
+// ---- where a value is built, not only where one is changed
+//
+// A site was a fn that takes a `Msg` and changes it. A `Msg` built anywhere
+// else was not seen at all — even `Msg { kind: "nope", .. }`. Now the struct is
+// followed in the code from wherever it is made.
+
+/// What `cargo build` would report for this crate source: `(kind, field, site)`.
+fn built_src(src: &str) -> Vec<(FindingKind, String, String)> {
+    let report = eval_unfold(&msg_toy_schema(), src).unwrap();
+    let mut found: Vec<_> = report
+        .findings
+        .into_iter()
+        .map(|f| (f.kind, f.field, f.site.unwrap_or_default()))
+        .collect();
+    found.sort_by(|a, b| (a.2.as_str(), a.1.as_str()).cmp(&(b.2.as_str(), b.1.as_str())));
+    found.dedup();
+    found
+}
+
+fn fails_in(src: &str) -> Vec<String> {
+    built_src(src)
+        .into_iter()
+        .filter(|(k, _, _)| *k == FindingKind::Fail)
+        .map(|(_, field, site)| format!("{} @ {}", field, site.split('.').next().unwrap_or("")))
+        .collect()
+}
+
+#[test]
+fn a_struct_literal_is_checked_wherever_it_is_written() {
+    // returned from a fn that takes no Msg
+    assert_eq!(fails_in(r#"fn b() -> Msg { Msg { kind: "hi".into(), name: None } }"#), ["name @ b"]);
+    // an illegal kind
+    assert_eq!(fails_in(r#"fn f() -> Msg { Msg { kind: "nope".into(), name: None } }"#), ["kind @ f"]);
+    // passed straight to a fn
+    assert_eq!(fails_in(r#"fn g() { send(Msg { kind: "nope".into(), name: None }); }"#), ["kind @ g"]);
+    // made by a closure
+    assert_eq!(fails_in(r#"fn h() { let make = || Msg { kind: "nope".into(), name: None }; make(); }"#), ["kind @ h"]);
+    // `Self` in its own impl
+    assert_eq!(fails_in(r#"impl Msg { fn hi() -> Self { Self { kind: "hi".into(), name: None } } }"#), ["name @ hi"]);
+    // legal, and nothing to say
+    assert_eq!(built_src(r#"fn ok() -> Msg { Msg { kind: "hi".into(), name: Some("Ada".into()) } }"#), []);
+}
+
+#[test]
+fn a_value_bound_by_let_is_followed_to_the_end_of_its_block() {
+    assert_eq!(fails_in(r#"fn c() { let m = Msg { kind: "hi".into(), name: None }; drop(m); }"#), ["name @ c"]);
+    // changed after it is made: the photo is where it ends up
+    assert_eq!(fails_in(r#"fn c2() { let mut m = Msg { kind: "bye".into(), name: None }; m.kind = "hi".into(); send(&m); }"#), ["name @ c2"]);
+    assert_eq!(built_src(r#"fn c3() { let mut m = Msg { kind: "hi".into(), name: None }; m.name = Some("Ada".into()); send(&m); }"#), []);
+    // every path is its own
+    assert_eq!(fails_in(r#"fn c4(x: bool) { let mut m = Msg { kind: "hi".into(), name: Some("Ada".into()) }; if x { m.name = None; } send(&m); }"#), ["name @ c4"]);
+}
+
+#[test]
+fn a_default_is_not_read_and_what_is_written_after_it_is() {
+    // `Msg::default()` is not read: what it gives the name is not known
+    let src = r#"fn d() -> Msg { let mut m = Msg::default(); m.kind = "hi".into(); m }"#;
+    assert_eq!(fails_in(src), Vec::<String>::new());
+    assert!(built_src(src).iter().any(|(k, f, _)| *k == FindingKind::Undecidable && f == "name"));
+    // …until it is written
+    assert_eq!(fails_in(r#"fn d2() -> Msg { let mut m = Msg::default(); m.kind = "hi".into(); m.name = None; m }"#), ["name @ d2"]);
+}
+
+#[test]
+fn a_constructor_is_followed_with_its_arguments() {
+    let new = r#"impl Msg { fn new(kind: &str, name: Option<String>) -> Msg { Msg { kind: kind.into(), name } } }"#;
+    assert_eq!(fails_in(&format!(r#"{new} fn e() -> Msg {{ Msg::new("hi", None) }}"#)), ["name @ e"]);
+    assert_eq!(fails_in(&format!(r#"{new} fn e2() -> Msg {{ Msg::new("nope", Some("Ada".into())) }}"#)), ["kind @ e2"]);
+    assert_eq!(fails_in(&format!(r#"{new} fn e3() {{ let m = Msg::new("hi", None); send(&m); }}"#)), ["name @ e3"]);
+    // an argument that is not known gives no verdict
+    let unknown = built_src(&format!(r#"{new} fn e4(k: &str) -> Msg {{ Msg::new(k, None) }}"#));
+    assert!(unknown.iter().all(|(k, _, _)| *k != FindingKind::Fail), "{unknown:?}");
+    assert!(unknown.iter().any(|(k, f, s)| *k == FindingKind::Undecidable && f == "kind" && s.starts_with("e4")));
+    // legal
+    assert_eq!(fails_in(&format!(r#"{new} fn e5() -> Msg {{ Msg::new("hi", Some("Ada".into())) }}"#)), Vec::<String>::new());
+    // a constructor that calls a constructor
+    let hi = r#"impl Msg { fn hi(name: Option<String>) -> Msg { Msg::new("hi", name) } }"#;
+    assert_eq!(fails_in(&format!(r#"{new} {hi} fn e6() -> Msg {{ Msg::hi(None) }}"#)), ["name @ e6"]);
+    // a constructor that builds with let and writes
+    let build = r#"fn make(name: Option<String>) -> Msg { let mut m = Msg { kind: "bye".into(), name: None }; m.kind = "hi".into(); m.name = name; m }"#;
+    assert_eq!(fails_in(&format!(r#"{build} fn e7() -> Msg {{ make(None) }}"#)), ["name @ e7"]);
+}
+
+#[test]
+fn a_literal_a_site_already_scores_is_not_scored_twice() {
+    // In a fn that takes a Msg, what it returns is that site's ending photo.
+    let src = r#"fn a(m: Msg) -> Msg { Msg { kind: "hi".into(), name: None } }"#;
+    let fails: Vec<_> = built_src(src).into_iter().filter(|(k, _, _)| *k == FindingKind::Fail).collect();
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    // a struct update from an unread base: the names it does not list are not known
+    let src = r#"fn u(other: Other) -> Msg { Msg { kind: "hi".into(), ..other.into() } }"#;
+    assert!(built_src(src).iter().all(|(k, _, _)| *k != FindingKind::Fail));
+}
+
+#[test]
+fn except_mutes_a_fn_that_builds_too() {
+    let src = r#"#[except("the illegal fixture")] fn fixture() -> Msg { Msg { kind: "hi".into(), name: None } }"#;
+    assert_eq!(fails_in(src), Vec::<String>::new());
+}
+
+/// A value moved into a call the walk does not follow leaves the fn there.
+/// What leaves is scored as it leaves — not forgotten.
+#[test]
+fn a_value_that_is_moved_away_is_scored_as_it_leaves() {
+    let hi_none = r#"m.kind = "hi".into(); m.name = None;"#;
+    // in a fn that takes a Msg (this was "can't tell" before)
+    assert_eq!(fails_in(&format!("fn f(mut m: Msg) {{ {hi_none} send(m); }}")), ["name @ f"]);
+    assert_eq!(fails_in(&format!("fn f2(mut m: Msg) {{ {hi_none} let receipt = send(m); }}")), ["name @ f2"]);
+    assert_eq!(fails_in(&format!("fn f3(mut m: Msg, out: &mut Vec<Msg>) {{ {hi_none} out.push(m); }}")), ["name @ f3"]);
+    // and where it is built
+    assert_eq!(fails_in(r#"fn g() { let m = Msg { kind: "hi".into(), name: None }; drop(m); }"#), ["name @ g"]);
+    // a borrow is not a move: the walk goes on, and sees the fix
+    assert_eq!(fails_in(&format!(r#"fn h(mut m: Msg) -> Msg {{ {hi_none} log(&m); m.name = Some("Ada".into()); m }}"#)), Vec::<String>::new());
+    // handed away and taken back is a new value: forgotten, not scored
+    let back = built_src(&format!("fn k(mut m: Msg) -> Msg {{ {hi_none} m = strip(m); m }}"));
+    assert!(back.iter().all(|(k, _, _)| *k != FindingKind::Fail), "{back:?}");
+}
+
+/// A struct literal is a new value. What was known before is kept only for a
+/// struct update from the subject itself.
+#[test]
+fn a_struct_literal_replaces_what_was_known_unless_it_updates_the_subject() {
+    // `..base()` is not read: the name is not known after
+    let fresh = built_src(r#"fn r(mut m: Msg) -> Msg { m.name = Some("Ada".into()); m = Msg { kind: "hi".into(), ..base() }; m }"#);
+    assert!(fresh.iter().any(|(k, f, _)| *k == FindingKind::Undecidable && f == "name"), "{fresh:?}");
+    // `..m` keeps it
+    assert_eq!(built_src(r#"fn r2(mut m: Msg) -> Msg { m.name = Some("Ada".into()); m = Msg { kind: "hi".into(), ..m }; m }"#), []);
+}

@@ -36,7 +36,7 @@ struct Msg {
 
 ### Compile time
 
-`#[derive(Schema)]` walks `src/` when the crate compiles. It follows field assigns, `if` / `match` arms, and helpers in the same file. Any path that **definitely** leaves `kind = "hi"` and `name = None` is a `compile_error!`.
+`#[derive(Schema)]` walks `src/` when the crate compiles. It looks at every place a `Msg` is **made** — a struct literal, `let m = Msg { … }`, `Msg::default()`, a constructor like `Msg::new("hi", None)` — and every fn that takes one and changes it. It follows field writes, `if` / `match` arms, loops, and helpers in any file of the crate. Any path that **definitely** ends with `kind = "hi"` and `name = None` is a `compile_error!`. A value it cannot see — a field set from a variable, an argument or a file — is not an error.
 
 ```rust
 fn greet(mut m: Msg) -> Msg {
@@ -52,6 +52,10 @@ fn for_kind(mut m: Msg) -> Msg {
     }
     m.name = None;          // else: kind is not hi — ok
     m
+}
+
+fn make() -> Msg {
+    Msg { kind: "hi".into(), name: None }   // fails too: a value is checked where it is made
 }
 
 fn via_helper(m: Msg) -> Msg {
