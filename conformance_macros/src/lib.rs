@@ -216,6 +216,61 @@ pub fn except(args: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+/// Say what this fn does to the message, where Unfold cannot follow its body:
+/// `#[reads("why")]` — it does not change it. A reason is required. A body the
+/// walk can read is followed instead; this does not overrule it.
+#[proc_macro_attribute]
+pub fn reads(args: TokenStream, item: TokenStream) -> TokenStream {
+    effect_claim("reads", args, item)
+}
+
+/// `#[writes(field, …, "why")]` — it may change these fields, and no others.
+#[proc_macro_attribute]
+pub fn writes(args: TokenStream, item: TokenStream) -> TokenStream {
+    effect_claim("writes", args, item)
+}
+
+fn effect_claim(which: &str, args: TokenStream, item: TokenStream) -> TokenStream {
+    let check = || -> syn::Result<()> {
+        let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        let args = syn::parse::Parser::parse(parser, args)?;
+        let usage = if which == "reads" {
+            "#[reads(\"why\")]"
+        } else {
+            "#[writes(field, …, \"why\")]"
+        };
+        let mut fields = 0;
+        let mut reason = None;
+        for arg in &args {
+            match arg {
+                syn::Expr::Path(p) if p.path.get_ident().is_some() => fields += 1,
+                syn::Expr::Lit(syn::ExprLit { lit: Lit::Str(s), .. }) => reason = Some(s.clone()),
+                other => return Err(syn::Error::new_spanned(other, format!("{usage}: a field name or the reason"))),
+            }
+        }
+        let Some(reason) = reason else {
+            return Err(syn::Error::new(proc_macro2::Span::call_site(), format!("{usage} needs a reason")));
+        };
+        if reason.value().trim().is_empty() {
+            return Err(syn::Error::new_spanned(reason, format!("{usage} needs a non-empty reason")));
+        }
+        match (which, fields) {
+            ("reads", 0) => Ok(()),
+            ("reads", _) => Err(syn::Error::new(proc_macro2::Span::call_site(), "#[reads] names no fields; use #[writes(…)]")),
+            (_, 0) => Err(syn::Error::new(proc_macro2::Span::call_site(), format!("{usage} names at least one field"))),
+            _ => Ok(()),
+        }
+    };
+    match check() {
+        Ok(()) => item,
+        Err(e) => {
+            let err = e.to_compile_error();
+            let item: proc_macro2::TokenStream = item.into();
+            quote! { #item #err }.into()
+        }
+    }
+}
+
 fn parse_except_message(args: TokenStream) -> syn::Result<String> {
     let lit: Lit = syn::parse(args)?;
     let Lit::Str(s) = lit else {

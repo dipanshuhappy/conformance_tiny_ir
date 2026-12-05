@@ -1116,3 +1116,109 @@ fn a_let_that_rebinds_the_subject_keeps_every_path() {
     assert!(report.fails().any(|f| f.field == "name" && f.site.as_deref().is_some_and(|s| s.starts_with("build"))),
         "{:?}", report.findings);
 }
+
+// ---- a call the walk does not follow: what it could do to the subject
+//
+// 1. follow it, in any file of the crate;
+// 2. else read its signature: `&self` cannot write, `&mut self` and `self` can;
+// 3. else it may have written anything, so forget;
+// 4. an author's `#[reads("why")]` / `#[writes(field, "why")]` on the
+//    definition says what it does, where it cannot be followed.
+
+/// A legal hi, one line, and the fn returns it. `extra` is more source in the same file.
+fn after_call(line: &str, extra: &str) -> Vec<(FindingKind, String)> {
+    let src = format!("{extra}\nfn build(mut m: Msg) -> Msg {{ {HI_ADA} {line} }}");
+    // Only what `build` ends with. A helper that writes a `Msg` is a site of
+    // its own, scored from an empty photo; that is not this question.
+    let report = eval_unfold_named(&msg_toy_schema(), &src, "build").unwrap();
+    let mut found: Vec<_> = report.findings.into_iter().map(|f| (f.kind, f.field)).collect();
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.dedup();
+    found
+}
+
+fn forgot_all() -> Vec<(FindingKind, String)> {
+    vec![cannot_tell("kind"), cannot_tell("name")]
+}
+
+#[test]
+fn an_unknown_method_on_the_subject_may_have_written_anything() {
+    assert_eq!(after_call("m.clear_name(); m", ""), forgot_all());
+    // …and a read the walk knows stays a read
+    assert_eq!(after_call("let n = m.clone(); m", ""), []);
+}
+
+#[test]
+fn a_call_that_hands_back_the_subject_is_a_new_value() {
+    assert_eq!(after_call("m = strip(m); m", ""), forgot_all());
+    assert_eq!(after_call("let m = m.without_name(); m", ""), forgot_all());
+    assert_eq!(after_call("strip(m)", ""), forgot_all());
+    // wrapping it is not changing it
+    assert_eq!(after_call("Ok(m)", ""), []);
+    assert_eq!(after_call("Box::new(m)", ""), []);
+    // and a shared borrow cannot write
+    assert_eq!(after_call("log(&m); m", ""), []);
+}
+
+#[test]
+fn a_signature_says_whether_a_method_can_write() {
+    let traits = "trait Check { fn ok(&self) -> bool; fn wipe(&mut self); fn into_bare(self) -> Msg; }";
+    assert_eq!(after_call("m.ok(); m", traits), [], "&self cannot write");
+    assert_eq!(after_call("if m.ok() { log(); } m", traits), []);
+    assert_eq!(after_call("m.wipe(); m", traits), forgot_all(), "&mut self can");
+    assert_eq!(after_call("m = m.into_bare(); m", traits), forgot_all(), "self hands back a new one");
+    // a method defined on Msg with a body is followed, not guessed at
+    let fix = "impl Msg { fn fix(&mut self) { self.name = None; } }";
+    assert_eq!(after_call("m.fix(); m", fix), [fail("name")]);
+}
+
+#[test]
+fn an_author_says_what_a_method_does_where_it_cannot_be_followed() {
+    let said = r#"trait Ops {
+        #[reads("fills a cache, never a field")] fn touch(&mut self);
+        #[writes(name, "clears the name and nothing else")] fn clear_name(&mut self);
+        #[writes(name)] fn no_reason(&mut self);
+    }"#;
+    assert_eq!(after_call("m.touch(); m", said), [], "#[reads] keeps the photo despite &mut self");
+    assert_eq!(after_call("m.clear_name(); m", said), [cannot_tell("name")], "#[writes(name)] forgets only name");
+    // a claim with no reason is not a claim: back to the signature
+    assert_eq!(after_call("m.no_reason(); m", said), forgot_all());
+}
+
+#[test]
+fn an_author_cannot_overrule_a_body_the_walk_can_read() {
+    let lies = r#"impl Msg { #[reads("trust me")] fn fix(&mut self) { self.name = None; } }"#;
+    assert_eq!(after_call("m.fix(); m", lies), [fail("name")]);
+}
+
+/// A crate is one table of fns: a helper in another file is followed.
+#[test]
+fn a_helper_in_another_file_of_the_crate_is_followed() {
+    let dir = std::env::temp_dir().join(format!("tiny_crate_{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("build.rs"), format!("fn build(mut m: Msg) -> Msg {{ {HI_ADA} m.clear_name(); m }}")).unwrap();
+    std::fs::write(src.join("ops.rs"), "impl Msg { fn clear_name(&mut self) { self.name = None; } }").unwrap();
+    let report = conformance_lang::eval_crate(&msg_toy_schema(), &dir).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let found: Vec<_> = report.findings.iter().map(|f| (f.kind.clone(), f.field.as_str(), f.site.clone().unwrap_or_default())).collect();
+    let from_build: Vec<_> = found.iter().filter(|(_, _, site)| site.contains("build.rs")).collect();
+    assert!(from_build.iter().any(|(k, f, _)| *k == FindingKind::Fail && *f == "name"), "{found:?}");
+    assert!(from_build.iter().all(|(k, _, _)| *k == FindingKind::Fail), "followed, not forgotten: {found:?}");
+}
+
+/// Two bodies under one name: which one runs is not a fact about the name.
+#[test]
+fn two_helpers_with_one_name_are_not_followed() {
+    let dir = std::env::temp_dir().join(format!("tiny_twice_{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("build.rs"), format!("fn build(mut m: Msg) -> Msg {{ {HI_ADA} fix(&mut m); m }}")).unwrap();
+    std::fs::write(src.join("a.rs"), "fn fix(m: &mut Msg) { log(); }").unwrap();
+    std::fs::write(src.join("b.rs"), "fn fix(m: &mut Msg) { m.name = None; }").unwrap();
+    let report = conformance_lang::eval_crate(&msg_toy_schema(), &dir).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let from_build: Vec<_> = report.findings.iter().filter(|f| f.site.as_deref().is_some_and(|s| s.contains("build.rs"))).collect();
+    assert!(from_build.iter().all(|f| f.kind != FindingKind::Fail), "neither body is known to run: {from_build:?}");
+    assert!(from_build.iter().any(|f| f.field == "name" && f.kind == FindingKind::Undecidable));
+}

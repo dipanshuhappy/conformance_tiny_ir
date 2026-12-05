@@ -402,7 +402,10 @@ photo    Known "hi"                   -- what this site wrote
 
 ## Unfold skips what it cannot read
 
-**Status: built for five shapes; two are still open.**
+**Status: built.** The five shapes are forgotten on, and the two that were
+left open are now handled by the call rule in DESIGN ("A call the walk does
+not follow"): follow it in any file of the crate, else the author's
+`#[reads]` / `#[writes]`, else the signature, else forget.
 
 The loop bug had a root: when the walker met a statement it did not understand,
 it **skipped** it and kept the old photo. The honest move is to **forget** —
@@ -422,7 +425,7 @@ DESIGN under "Path split": "What the walk cannot read, it forgets."
 A read still forgets nothing: `log(&m)`, `println!("{}", m.kind)`,
 `m.kind.clone()`, `if m.name.is_some()`.
 
-### Still open (tested: each one still passes)
+### Were open, now handled (they passed silently before)
 
 | Shape | Why it was left |
 |---|---|
@@ -435,9 +438,9 @@ Forgetting on all of these is correct, and would turn many decided answers into
 "can't tell" in Ampere and recon: every out-of-file method on the message would
 wipe the photo.
 
-### Open questions for when we return
+### Still open
 
-- How many such calls do Ampere and recon make on a Schema value? That decides
-  whether forgetting is affordable.
-- Could the walk follow across files, so fewer helpers are "outside"?
-- Or an opt-in: an attribute on a helper that says "this only reads"?
+- How many calls on a Schema value in Ampere and recon go outside the crate?
+  Those are forgotten on, and nobody can annotate them. Not measured yet.
+- `&self` is taken to not write. A message type with a `Cell` or `RefCell`
+  inside breaks that, and must say so with `#[writes]`.

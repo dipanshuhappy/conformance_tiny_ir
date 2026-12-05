@@ -34,6 +34,7 @@ pub struct Observation {
     pub rewrites: CheckReport,
 }
 
+#[derive(Clone)]
 struct FnDef {
     name: String,
     subject: String,
@@ -41,6 +42,32 @@ struct FnDef {
     is_tuple: bool,
     block: Block,
     except: Option<String>,
+    /// The type of the `impl` it is in; `None` for a free fn or a trait.
+    impl_ty: Option<String>,
+    /// How it takes the subject: the receiver, or a parameter of the Schema's type.
+    takes: Option<Takes>,
+    /// What its author says it does: `#[reads("why")]` / `#[writes(f, "why")]`.
+    said: Option<Said>,
+    /// A body the walk may follow. A trait method with no default has none.
+    has_body: bool,
+}
+
+/// How a fn takes the subject: the signature's word on whether it can write.
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    /// `&self` / `&Msg`: cannot write it.
+    Shared,
+    /// `&mut self` / `&mut Msg`: can write any of it.
+    Mut,
+    /// `self` / `Msg`: takes it, and whatever comes back is a new value.
+    Owned,
+}
+
+/// What an author says a fn does to the subject, with the reason.
+#[derive(Clone)]
+enum Said {
+    Reads,
+    Writes(BTreeSet<String>),
 }
 
 struct Path {
@@ -97,6 +124,8 @@ impl Path {
 /// `&mut`, or has a method called on it that is not known to only read.
 struct Scan<'a> {
     subject: &'a str,
+    /// Every fn of the crate, and the Schema's type, for what a call can do.
+    calls: Option<(&'a BTreeMap<String, Vec<FnDef>>, &'a str)>,
     /// `&mut subject` went somewhere: any field may have been written.
     all: bool,
     fields: BTreeSet<String>,
@@ -106,9 +135,45 @@ impl<'a> Scan<'a> {
     fn of(subject: &'a str) -> Self {
         Scan {
             subject,
+            calls: None,
             all: false,
             fields: BTreeSet::new(),
         }
+    }
+
+    /// What a call not followed may have done to the subject, by the rule:
+    /// an author's word, else the signature, else anything.
+    fn call(&mut self, defs: &[&FnDef], fallback: Option<Takes>) {
+        let mut said_or_signed = false;
+        for def in defs {
+            match (&def.said, def.takes) {
+                (Some(Said::Reads), _) => {}
+                (Some(Said::Writes(fields)), _) => self.fields.extend(fields.iter().cloned()),
+                (None, Some(Takes::Shared)) => {}
+                (None, Some(Takes::Mut | Takes::Owned)) | (None, None) => self.all = true,
+            }
+            said_or_signed = true;
+        }
+        if !said_or_signed {
+            match fallback {
+                Some(Takes::Shared) => {}
+                _ => self.all = true,
+            }
+        }
+    }
+
+    /// The fns the crate has under `name` that could be the one called.
+    /// On the subject, a method of its own type or of a trait.
+    fn defs(&self, name: &str, on_subject: bool) -> Vec<&'a FnDef> {
+        let Some((fns, ty)) = self.calls else {
+            return Vec::new();
+        };
+        fns.get(name)
+            .into_iter()
+            .flatten()
+            .filter(|d| !on_subject || d.impl_ty.is_none() || d.impl_ty.as_deref() == Some(ty))
+            .filter(|d| !on_subject || d.takes.is_some())
+            .collect()
     }
 
     /// `place` is written through. Which part of the subject is that?
@@ -176,12 +241,41 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-        // A method on the subject itself is not judged here: whether
-        // `m.check()` writes is not something its name can say.
-        if !only_reads(m) && !is_subject(&m.receiver, self.subject) {
+        if is_subject(&m.receiver, self.subject) {
+            // A method on the subject: its name says nothing, its signature does.
+            let defs = self.defs(&m.method.to_string(), true);
+            let known_read = only_reads(m).then_some(Takes::Shared);
+            self.call(&defs, known_read);
+        } else if !only_reads(m) {
             self.written(&m.receiver);
         }
         syn::visit::visit_expr_method_call(self, m);
+    }
+
+    fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+        let callee = path_last(&c.func);
+        // `Ok(m)`, `Some(m)`, `Box::new(m)`, `T::from(m)`: wrapping it is not
+        // changing it. A capital is a constructor, by Rust's own convention.
+        let wraps = callee.as_deref().is_some_and(|n| {
+            n.starts_with(|c: char| c.is_ascii_uppercase()) || (c.args.len() == 1 && matches!(n, "new" | "from"))
+        });
+        for arg in &c.args {
+            // The subject handed over whole, or by `&mut`: what may the callee do?
+            let handed = match arg {
+                Expr::Reference(r) if r.mutability.is_some() && is_subject(&r.expr, self.subject) => Some(Takes::Mut),
+                Expr::Path(_) if is_subject(arg, self.subject) && !wraps => Some(Takes::Owned),
+                _ => None,
+            };
+            match handed {
+                // Unknown callee: `&mut m` or `m` handed over may come back changed.
+                Some(_) => {
+                    let defs = callee.as_deref().map(|n| self.defs(n, false)).unwrap_or_default();
+                    self.call(&defs, None);
+                }
+                None => self.visit_expr(arg),
+            }
+        }
+        self.visit_expr(&c.func);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -281,9 +375,19 @@ pub fn unfold(schema: &Schema, source: &str) -> Result<Vec<Observation>, String>
 fn unfold_ex(schema: &Schema, source: &str) -> Result<(Vec<Observation>, Vec<Skip>), String> {
     let file: syn::File = parse_str(source).map_err(|e| e.to_string())?;
     let fns = collect_fns(&file, schema);
+    Ok(unfold_sites(schema, &fns, &fns))
+}
+
+/// Run every site in `sites`, following calls through `fns` — the table of
+/// the whole crate, of which `sites` may be one file.
+fn unfold_sites(
+    schema: &Schema,
+    sites: &BTreeMap<String, Vec<FnDef>>,
+    fns: &BTreeMap<String, Vec<FnDef>>,
+) -> (Vec<Observation>, Vec<Skip>) {
     let mut skipped = Vec::new();
     let mut out = Vec::new();
-    for def in fns.values().flatten() {
+    for def in sites.values().flatten() {
         if !def.is_tuple {
             continue;
         }
@@ -296,13 +400,13 @@ fn unfold_ex(schema: &Schema, source: &str) -> Result<(Vec<Observation>, Vec<Ski
         }
         let engine = Engine {
             schema,
-            fns: &fns,
+            fns,
             subject: &def.subject,
             depth: 0,
         };
         out.extend(engine.run(def));
     }
-    Ok((out, skipped))
+    (out, skipped)
 }
 
 pub fn eval_unfold(schema: &Schema, source: &str) -> Result<CheckReport, String> {
@@ -365,9 +469,29 @@ pub fn eval_tree(schema: &Schema, dir: &FsPath) -> Result<CheckReport, String> {
     if !dir.exists() {
         return Ok(report);
     }
+    // One table for the crate: a call is followed into whichever file holds it.
+    let mut files = Vec::new();
+    let mut fns: BTreeMap<String, Vec<FnDef>> = BTreeMap::new();
     for path in rust_files(dir)? {
         let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut one = eval_unfold(schema, &src)?;
+        let file: syn::File = parse_str(&src).map_err(|e| format!("{}: {e}", path.display()))?;
+        let here = collect_fns(&file, schema);
+        for (name, defs) in &here {
+            fns.entry(name.clone()).or_default().extend(defs.iter().cloned());
+        }
+        files.push((path, here));
+    }
+    for (path, sites) in files {
+        let (obs, skipped) = unfold_sites(schema, &sites, &fns);
+        let mut one = CheckReport {
+            skipped,
+            ..CheckReport::default()
+        };
+        for ob in obs {
+            one.merge(ob.rewrites);
+            one.findings
+                .extend(eval_schema(schema, &ob.ctx, Some(&ob.label)).findings);
+        }
         let file = path.display().to_string();
         for f in &mut one.findings {
             f.site = Some(match &f.site {
@@ -419,6 +543,27 @@ fn collect_fns(file: &syn::File, schema: &Schema) -> BTreeMap<String, Vec<FnDef>
                 fns.entry(def.name.clone()).or_default().push(def);
             }
             Item::Impl(im) => collect_impl(&mut fns, im, schema),
+            Item::Trait(t) => {
+                for item in &t.items {
+                    let syn::TraitItem::Fn(m) = item else { continue };
+                    let empty = Block {
+                        brace_token: Default::default(),
+                        stmts: vec![],
+                    };
+                    let mut def = fn_from_parts(
+                        m.sig.ident.to_string(),
+                        &m.sig.inputs,
+                        m.default.as_ref().unwrap_or(&empty),
+                        &m.attrs,
+                        None,
+                        schema,
+                    );
+                    // A trait's own body is not the one an impl runs.
+                    def.has_body = false;
+                    def.is_tuple = false;
+                    fns.entry(def.name.clone()).or_default().push(def);
+                }
+            }
             _ => {}
         }
     }
@@ -450,13 +595,21 @@ fn fn_from_parts(
     schema: &Schema,
 ) -> FnDef {
     let except = except_reason(attrs);
+    let said = said(attrs);
     let mut subject = String::new();
     let mut params = Vec::new();
     let mut is_tuple = false;
+    let mut takes = None;
     for input in inputs {
         match input {
-            FnArg::Receiver(_) => {
+            FnArg::Receiver(r) => {
                 subject = "self".into();
+                takes = Some(match (&r.reference, &r.mutability) {
+                    (Some(_), Some(_)) => Takes::Mut,
+                    (Some(_), None) => Takes::Shared,
+                    // `self`, `mut self`, `self: Box<Self>`: taken whole
+                    (None, _) => Takes::Owned,
+                });
                 if impl_ty == Some(schema.name.as_str()) {
                     is_tuple = true;
                 }
@@ -467,6 +620,11 @@ fn fn_from_parts(
                 if type_last_ident(&pat.ty).as_deref() == Some(schema.name.as_str()) {
                     is_tuple = true;
                     subject = pname;
+                    takes = Some(match &*pat.ty {
+                        Type::Reference(r) if r.mutability.is_some() => Takes::Mut,
+                        Type::Reference(_) => Takes::Shared,
+                        _ => Takes::Owned,
+                    });
                 } else {
                     if subject.is_empty() {
                         subject = pname.clone();
@@ -483,11 +641,54 @@ fn fn_from_parts(
         is_tuple,
         block: block.clone(),
         except,
+        impl_ty: impl_ty.map(str::to_string),
+        takes,
+        said,
+        has_body: true,
     }
 }
 
+/// `#[reads("why")]` or `#[writes(field, …, "why")]`. A claim with no reason is
+/// not a claim: the walk ignores it, and the macro refuses it at build time.
+fn said(attrs: &[Attribute]) -> Option<Said> {
+    for attr in attrs {
+        let Some(name) = attr.path().segments.last().map(|s| s.ident.to_string()) else {
+            continue;
+        };
+        if name != "reads" && name != "writes" {
+            continue;
+        }
+        let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+        let Ok(args) = attr.parse_args_with(parser) else {
+            continue;
+        };
+        let mut fields = BTreeSet::new();
+        let mut reason = None;
+        for arg in &args {
+            match arg {
+                Expr::Path(p) => fields.extend(p.path.get_ident().map(|i| i.to_string())),
+                Expr::Lit(ExprLit { lit: Lit::Str(s), .. }) => reason = Some(s.value()),
+                _ => return None,
+            }
+        }
+        if reason.is_none_or(|r| r.trim().is_empty()) {
+            return None;
+        }
+        return match name.as_str() {
+            "reads" if fields.is_empty() => Some(Said::Reads),
+            "writes" if !fields.is_empty() => Some(Said::Writes(fields)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The one body that a call of `name` on the subject runs. Two bodies under
+/// one name: which runs is not a fact about the name, so neither is followed.
 fn find_tuple<'a>(fns: &'a BTreeMap<String, Vec<FnDef>>, name: &str) -> Option<&'a FnDef> {
-    fns.get(name)?.iter().find(|d| d.is_tuple)
+    let mut bodies = fns.get(name)?.iter().filter(|d| d.is_tuple && d.has_body);
+    let one = bodies.next()?;
+    bodies.next().is_none().then_some(one)
 }
 
 fn find_slot<'a>(fns: &'a BTreeMap<String, Vec<FnDef>>, name: &str) -> Option<&'a FnDef> {
@@ -576,7 +777,7 @@ impl Engine<'_> {
             Stmt::Local(local) => continue_with(self.exec_local(local, ctx, label)),
             // A macro in statement position is code the walk may not be able to read.
             Stmt::Macro(m) => {
-                let mut scan = Scan::of(self.subject);
+                let mut scan = self.scan();
                 scan.visit_macro(&m.mac);
                 continue_with(vec![Path::at(self.forget(ctx, &scan), label, false)])
             }
@@ -879,7 +1080,7 @@ impl Engine<'_> {
         }
         // Some other place: a member deeper than a field, an index, or not the
         // subject at all. The walk does not model it, so it does not keep it.
-        let mut scan = Scan::of(self.subject);
+        let mut scan = self.scan();
         scan.visit_expr_assign(a);
         vec![Path::at(self.forget(ctx, &scan), label, false)]
     }
@@ -988,9 +1189,16 @@ impl Engine<'_> {
     /// known afterwards. Skipping it would keep a photo of a value that may be
     /// gone.
     fn unread(&self, expr: &Expr, ctx: ValueCtx) -> ValueCtx {
-        let mut scan = Scan::of(self.subject);
+        let mut scan = self.scan();
         scan.visit_expr(expr);
         self.forget(ctx, &scan)
+    }
+
+    fn scan(&self) -> Scan<'_> {
+        Scan {
+            calls: Some((self.fns, self.schema.name.as_str())),
+            ..Scan::of(self.subject)
+        }
     }
 
     fn forget(&self, ctx: ValueCtx, scan: &Scan<'_>) -> ValueCtx {
