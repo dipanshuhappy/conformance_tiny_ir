@@ -112,10 +112,16 @@ function readCheck(type, check) {
  * check after it sees the changed one; so nothing after an unread check is
  * read. A format schema (`z.int()`, `z.email()`) is its own first check.
  */
-function readChecks(node) {
+function readChecks(node, cx) {
   const def = node._zod.def
-  const arms = []
+  let arms = []
   for (const check of [...(def.check ? [node] : []), ...(def.checks ?? [])]) {
+    // On the way out, a check that rewrites the value starts it afresh: what
+    // came before was about a value that is gone. Only what follows holds.
+    if (cx.io === 'output' && OVERWRITE(check)) {
+      arms = []
+      continue
+    }
     const words = readCheck(def.type, check)
     if (!words) return { arms, unread: check._zod.def.format ?? check._zod.def.check }
     arms.push(...words)
@@ -124,6 +130,46 @@ function readChecks(node) {
 }
 
 const stillRuns = (unread) => unread && `Zod still runs \`${unread}\`, and any check after it`
+
+const OVERWRITE = (check) => check._zod.def.check === 'overwrite'
+
+/**
+ * Whether what comes out of Zod can differ from what went in: a transform, a
+ * pipe, a default, a catch, a coercion, a check that rewrites (`.trim()`).
+ * With `strips`, a plain object counts too: it drops the names it does not list.
+ */
+export function alters(node, strips = true, seen = new Set()) {
+  if (seen.has(node)) return false
+  seen.add(node)
+  const def = node._zod.def
+  if (['pipe', 'transform', 'default', 'prefault', 'catch'].includes(def.type) || def.coerce) return true
+  if ((def.checks ?? []).some(OVERWRITE)) return true
+  const under = (n) => n && alters(n, strips, seen)
+  switch (def.type) {
+    case 'object':
+      if (strips && !def.catchall) return true
+      return Object.values(def.shape).some(under) || under(def.catchall)
+    case 'array':
+      return under(def.element)
+    case 'tuple':
+      return def.items.some(under) || under(def.rest)
+    case 'record':
+      return under(def.keyType) || under(def.valueType)
+    case 'union':
+      return def.options.some(under)
+    case 'intersection':
+      return under(def.left) || under(def.right)
+    case 'optional':
+    case 'nullable':
+    case 'readonly':
+    case 'nonoptional':
+      return under(def.innerType)
+    case 'lazy':
+      return under(def.getter())
+    default:
+      return false
+  }
+}
 
 const open = (def) => !def.catchall || ['unknown', 'any'].includes(def.catchall._zod.def.type)
 
@@ -149,9 +195,10 @@ function data(node, path, cx) {
     case 'number':
     case 'boolean':
     case 'null': {
-      // A coercion accepts what it can convert: "5" is a legal z.coerce.number().
-      if (def.coerce) return null
-      const { arms, unread } = readChecks(node)
+      // Going in, a coercion accepts what JS can convert ("5" for a number):
+      // that is JS's rule, and Zod runs it. Coming out, it is the plain kind.
+      if (def.coerce && cx.io === 'input') return null
+      const { arms, unread } = readChecks(node, cx)
       const words = [{ is: def.type }, ...arms]
       return { arms: words, exact: !unread, as: words.map(wordName).join(', '), why: stillRuns(unread) }
     }
@@ -193,7 +240,7 @@ function data(node, path, cx) {
       const fields = new Map(
         names.map((name) => {
           const arms = lower(def.valueType, at(path, name), cx)
-          return [name, def.partial || mayBeLeftOut(def.valueType) ? orAbsent(arms) : arms]
+          return [name, def.partial || mayBeMissing(def.valueType, cx) ? orAbsent(arms) : arms]
         }),
       )
       return {
@@ -208,7 +255,7 @@ function data(node, path, cx) {
       // the item may be: optional, or filled in by a default. (`z.any()` takes
       // `undefined` and still has to be there.)
       let required = def.items.length
-      while (required > 0 && mayBeLeftOut(def.items[required - 1])) required--
+      while (required > 0 && mayBeMissing(def.items[required - 1], cx)) required--
       const places = def.items.map((child, i) => {
         const rule = together(lower(child, `${path}[${i}]`, cx))
         return { item: [i, i < required ? rule : { any: [rule, 'absent'] }] }
@@ -230,7 +277,7 @@ function data(node, path, cx) {
       // Everything else an item must be goes through `each`: one item, one slot.
       const walked = item.filter((arm) => arm.nested)
       const rest = item.filter((arm) => !arm.nested)
-      const { arms, unread } = readChecks(node)
+      const { arms, unread } = readChecks(node, cx)
       return {
         arms: [{ shape: 'array' }, { each: rest.length === 1 ? rest[0] : { all: rest } }, ...walked, ...arms],
         exact: !unread,
@@ -240,16 +287,56 @@ function data(node, path, cx) {
     }
     case 'union':
       return def.discriminator ? variants(def, path, cx) : alternatives(def, path, cx)
-    case 'intersection':
-      return {
-        arms: [...lower(def.left, path, cx), ...lower(def.right, path, cx)],
-        exact: bare,
-        as: 'both sides',
-        why: 'the intersection has its own check',
+    case 'intersection': {
+      // Coming out, Zod merges what both sides let out: neither side alone may
+      // say "no other names". Inside, nothing does — fewer rules, never a wrong one.
+      cx.merging++
+      try {
+        return intersect(def, path, cx, bare)
+      } finally {
+        cx.merging--
       }
+    }
     case 'lazy':
       // `z.lazy` is a name for a schema that is not written yet.
       return { arms: lower(def.getter(), path, cx), exact: bare, as: 'the schema it names', why: 'the wrapper has its own check' }
+    case 'default':
+    case 'prefault':
+      // Present, it is the inner rule. Missing is the slot's business: going
+      // in, it may be; coming out, it never is — the default fills it.
+      return { arms: lower(def.innerType, path, cx), exact: bare, as: 'the inner rule; a default fills it in', why: 'the wrapper has its own check' }
+    case 'catch':
+      // Going in, a catch takes anything: what fails is replaced. Coming out,
+      // it is the inner value or what the catch put there — a function's answer.
+      return cx.io === 'input'
+        ? { arms: [], exact: bare, as: 'anything: a catch takes every input', why: 'the wrapper has its own check' }
+        : { arms: [], exact: false, as: 'the inner value, or what the catch put in its place', why: 'what a catch puts in place is a function\'s answer' }
+    case 'transform':
+      // Code. Going in, Zod is asked; coming out, it is whatever it returns.
+      return cx.io === 'input' ? null : { arms: [], exact: false, as: 'whatever the function returns', why: 'the output of a function is not data' }
+    case 'pipe': {
+      const into = def.in._zod.def.type
+      if (cx.io === 'output') {
+        if (def.out._zod.def.type === 'transform') {
+          return { arms: [], exact: false, as: 'whatever the function returns', why: 'the output of a function is not data' }
+        }
+        return { arms: lower(def.out, path, cx), exact: bare, as: 'what the second schema lets out', why: 'the pipe has its own check' }
+      }
+      // Going in. A preprocess runs code first: Zod is asked.
+      if (into === 'transform') return null
+      const first = lower(def.in, path, cx)
+      // The second schema sees what the first lets out. When that is what went
+      // in, its rules are rules on this value too.
+      if (!alters(def.in)) {
+        return { arms: [...first, ...lower(def.out, path, cx)], exact: bare, as: 'both schemas, on one value', why: 'the pipe has its own check' }
+      }
+      return {
+        arms: first,
+        exact: false,
+        as: 'the first schema',
+        why: def.out._zod.def.type === 'transform' ? 'a transform runs code: Zod still asks whether it accepts' : 'the second schema sees a changed value: Zod still asks',
+      }
+    }
     case 'optional':
     case 'readonly':
       // The slot holds a value here; absence is the slot's business.
@@ -259,12 +346,22 @@ function data(node, path, cx) {
   }
 }
 
+function intersect(def, path, cx, bare) {
+  return {
+    arms: [...lower(def.left, path, cx), ...lower(def.right, path, cx)],
+    exact: bare,
+    as: 'both sides',
+    why: 'the intersection has its own check',
+  }
+}
+
 /** Several rules for one slot, as one rule. */
 const together = (arms) => (arms.length === 1 ? arms[0] : { all: arms })
 
 /** The rule for the names an object does not list, or nothing when they are free. */
 function others(catchall, path, cx) {
-  if (!catchall) return undefined
+  // A plain object drops the names it does not list: none come out.
+  if (!catchall) return cx.io === 'output' && !cx.merging ? ['absent'] : undefined
   const { type, checks } = catchall._zod.def
   if (!checks?.length && (type === 'unknown' || type === 'any')) return undefined
   if (!checks?.length && type === 'never') return ['absent']
@@ -352,7 +449,8 @@ function zod(node, path, cx) {
 }
 
 const REASON = {
-  pipe: 'a transform changes the value; Zod is asked whether the input is accepted',
+  pipe: 'a preprocess runs code before the schema; Zod is asked whether the input is accepted',
+  transform: 'a function is not data',
   custom: 'a function is not data',
   deep: 'it is nested deeper than Tiny follows a schema into itself',
 }
@@ -397,6 +495,14 @@ function written(node, path, cx, entry, d, tooDeep) {
     Object.assign(entry, { landed: 'data', as: d.as })
     return d.arms
   }
+  // Zod checks what goes in. On the way out it can stand in only where nothing
+  // is changed on the way through (dropping unlisted names aside: an output
+  // has none to drop).
+  if (cx.io === 'output' && alters(node, false)) {
+    const why = d?.why ?? (tooDeep ? REASON.deep : reasonFor(node._zod.def))
+    Object.assign(entry, { landed: 'part not checked', as: d?.as, why: `${why}; on the way out Zod cannot be asked` })
+    return d?.arms ?? []
+  }
   const asked = zod(node, path, cx)
   if (d) {
     Object.assign(entry, { landed: 'data + zod', as: d.as, why: d.why })
@@ -410,8 +516,24 @@ function written(node, path, cx, entry, d, tooDeep) {
 
 const orAbsent = (arms) => arms.map((arm) => ({ any: [arm, 'absent'] }))
 
-/** Zod's own word on whether a key, or a place at the end of a tuple, may be left out. */
-const mayBeLeftOut = (node) => ['optional', 'defaulted'].includes(node._zod.optin)
+/**
+ * Zod's own word on whether a key, or a place at the end of a tuple, may be
+ * missing. Going in: optional or defaulted — and Zod must take that `undefined`
+ * (a `prefault` whose value fails does not). Coming out: only optional; a
+ * default always fills it.
+ */
+function mayBeMissing(node, cx) {
+  if (cx.io === 'output') return node._zod.optout === 'optional'
+  const optin = node._zod.optin
+  if (optin === 'optional') return true
+  if (optin !== 'defaulted') return false
+  // A missing key takes the default, and the default must pass.
+  try {
+    return node.safeParse(undefined).success
+  } catch {
+    return true // an async rule cannot be run here; Zod's own word stands
+  }
+}
 
 /**
  * A key of an object. It may be missing exactly where Zod marks the child
@@ -420,7 +542,7 @@ const mayBeLeftOut = (node) => ['optional', 'defaulted'].includes(node._zod.opti
  */
 function slot(node, path, cx) {
   const arms = lower(node, path, cx)
-  return mayBeLeftOut(node) ? orAbsent(arms) : arms
+  return mayBeMissing(node, cx) ? orAbsent(arms) : arms
 }
 
 /** The value itself, which has no key to be missing: no value at all is `undefined`. */
@@ -428,7 +550,10 @@ function root(node, cx) {
   const arms = lower(node, '', cx)
   let nothingIsLegal
   try {
-    nothingIsLegal = node.safeParse(undefined).success
+    nothingIsLegal =
+      cx.io === 'output'
+        ? node._zod.optout === 'optional' || (!alters(node, false) && node.safeParse(undefined).success)
+        : node.safeParse(undefined).success
   } catch (e) {
     throw new Error(`cannot translate \`${shown('')}\`: Zod could not parse it synchronously (${e.message})`)
   }
@@ -494,6 +619,93 @@ function photo(v) {
   }
 }
 
+// ---- Observe, run by Zod: from what goes in, what comes out
+
+const under = (u, path) => !path || u === path || u.startsWith(`${path}.`)
+
+/** A value Zod can be handed whole: no part unseen, unread, or absent. */
+function whole(v, path, unknown) {
+  if ([...unknown].some((u) => under(u, path))) return false
+  if (v === undefined || v === null) return false
+  if (Array.isArray(v)) return v.every((item) => whole(item, '\u0000', unknown))
+  // An observed record may have names that were not seen; it is never whole.
+  return typeof v !== 'object'
+}
+
+/** A JSON value Zod handed back, as an observation: holes and `null` are not labels it has. */
+function observed(v, path, out) {
+  const { value, hole, holes } = snap(v, path)
+  if (hole || holes.length || containsNull(value)) {
+    out.push(path)
+    return undefined
+  }
+  return value
+}
+
+const containsNull = (v) => v === null || (typeof v === 'object' && Object.values(v).some(containsNull))
+
+function outputOf(node, v, path, unknown, out, depth) {
+  const def = node._zod.def
+  if (depth > DEPTH) return undefined
+  const isUnread = unknown.has(path)
+  // Nothing changes on the way through: what was seen is what comes out.
+  if (!alters(node)) {
+    for (const u of unknown) if (under(u, path)) out.push(u)
+    return isUnread ? undefined : v
+  }
+  if (def.type === 'default' || def.type === 'prefault') {
+    // Not there going in: the default is what comes out.
+    if (v === null && !isUnread) {
+      const r = node.safeParse(undefined)
+      return r.success ? observed(r.data, path, out) : undefined
+    }
+    // There, or not seen: something comes out, at least the default.
+    if (v === undefined || isUnread) {
+      out.push(path)
+      return undefined
+    }
+    return outputOf(def.innerType, v, path, unknown, out, depth + 1)
+  }
+  if (isUnread || v === undefined) return undefined
+  if (v === null) return null
+  // Fully known: Zod runs on it, and what it hands back is the output.
+  if (whole(v, path, unknown)) {
+    let r
+    try {
+      r = node.safeParse(v)
+    } catch {
+      return undefined // an async transform cannot run here
+    }
+    return r.success ? observed(r.data, path, out) : undefined
+  }
+  // Seen in part: a record, or a wrapper, is followed into.
+  switch (def.type) {
+    case 'object': {
+      if (typeof v !== 'object' || Array.isArray(v)) return undefined
+      const result = {}
+      for (const [key, member] of Object.entries(v)) {
+        const child = def.shape[key] ?? def.catchall
+        // A plain object drops what it does not list.
+        const o = child ? outputOf(child, member, at(path, key), unknown, out, depth + 1) : undefined
+        if (o !== undefined) result[key] = o
+      }
+      // A name not seen going in may still come out: a default fills it.
+      for (const key of Object.keys(def.shape)) {
+        if (!(key in v)) outputOf(def.shape[key], undefined, at(path, key), unknown, out, depth + 1)
+      }
+      return result
+    }
+    case 'optional':
+    case 'nullable':
+    case 'readonly':
+      return outputOf(def.innerType, v, path, unknown, out, depth + 1)
+    case 'lazy':
+      return outputOf(def.getter(), v, path, unknown, out, depth + 1)
+    default:
+      return undefined
+  }
+}
+
 // ---- the frontend
 
 /**
@@ -501,8 +713,9 @@ function photo(v) {
  * @returns `schema` (SchemaData — the Tiny schema, as data), `report` (where
  *   each Zod rule landed) and `check(value)`.
  */
-export function fromZod(zodSchema, { name = 'Zod' } = {}) {
-  const cx = { names: [], impls: {}, report: [], open: new Set(), rules: new Map(), defs: {} }
+export function fromZod(zodSchema, { name = 'Zod', io = 'input' } = {}) {
+  if (io !== 'input' && io !== 'output') throw new Error(`io is 'input' or 'output', not ${JSON.stringify(io)}`)
+  const cx = { io, merging: 0, names: [], impls: {}, report: [], open: new Set(), rules: new Map(), defs: {} }
   const invariants = root(zodSchema, cx)
   const schema = { name, fields: [{ name: ROOT, locator: { path: ROOT }, invariants }], ...(cx.rules.size ? { defs: cx.defs } : {}) }
   const conformance = new Conformance(JSON.stringify(schema), [], cx.names)
@@ -512,8 +725,24 @@ export function fromZod(zodSchema, { name = 'Zod' } = {}) {
   }
 
   return {
+    io,
     schema,
     report: cx.report,
+    /**
+     * Observe, run by Zod. What comes out of Zod, from what was *seen* going in:
+     * each part Zod would change and that is fully known is run through Zod —
+     * a transform, a coercion, a default — and what is not known stays not
+     * known. The result is an observation, for `checkObserved` on the output
+     * side. A part Zod changes and rejects has no output: it is left
+     * unobserved, and the input side is where it fails. A part Zod does not
+     * change passes through as it was seen; whether it is legal is for the
+     * checks to say, not for this step.
+     */
+    observeOutput(seen, unknown = []) {
+      const out = []
+      const value = outputOf(zodSchema, seen, '', new Set(unknown), out, 0)
+      return { seen: value, unknown: out }
+    },
     /** Pass is no findings. `fail` is Known-illegal. `undecidable` is never a verdict. */
     check(value) {
       const { json, unseen } = photo(value)

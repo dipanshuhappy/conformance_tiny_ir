@@ -325,8 +325,41 @@ A value is photographed only if the photo can be handed back unchanged. A
 no prototype, a symbol key, a key named `__proto__`: each is a hole, named in
 `unseen`, never guessed at.
 
-An empty slot is legal exactly when Zod accepts `undefined` there. That is
-asked of Zod once, when the Schema is written, and becomes `any(I, absent)`.
+**Two sides.** Zod checks a value and may change it: a default fills it in, a
+coercion converts it, a transform runs code, `.trim()` rewrites it, a plain
+object drops the names it does not list. So a Zod schema stands for two
+regions, and `fromZod(schema, { io })` writes one of them.
+
+| | going in (`io: 'input'`, the default) | coming out (`io: 'output'`) |
+|---|---|---|
+| `.default()` / `.prefault()` | may be missing — if the default passes | always there; the inner rule |
+| `.catch()` | anything | the inner value or the catch's: not checked |
+| `.transform(f)` | the schema before it, and Zod runs `f` | whatever `f` returns: nothing to check |
+| `.pipe(b)` | both, when the first changes nothing; else the first, and Zod | `b` |
+| `z.coerce.number()` | what JS's `Number()` converts: Zod runs it | a number |
+| `.trim().max(3)` | `max` is about the untrimmed value: not read | `max(3)`, on the trimmed value |
+| `z.object({…})` | other names are free | no other names |
+| `z.intersection(a, b)` | both | both, and neither alone says "no other names" |
+
+Coming out, Zod cannot stand in: it checks inputs, not outputs. So a part that
+changes the value and has no data form is reported `part not checked`, never
+asked. The test holds the output side to the one law it can be held to: a
+value Zod hands back is never failed.
+
+**Observe, run by Zod.** When Tiny runs from JavaScript, JavaScript is there to
+run. `observeOutput(seen, unknown)` is an Observe step: each part Zod would
+change and that is fully known is run through Zod, and what it hands back is
+the output photo; a default known to be absent is filled in; what is not
+known stays not known. A part Zod changes and rejects has no output and is
+left unobserved — the input side is where it fails. A part Zod does not
+change passes through as it was seen. On a value seen whole, the step gives
+what Zod gives. From Rust alone there is no JavaScript, so a transform or a
+coercion is not run there.
+
+For the value itself, which has no key, no value at all is `undefined`, and
+that is asked of Zod once, when the Schema is written; it becomes `any(I,
+absent)`. A key is the other question, above: Zod's own word on whether it may
+be missing.
 
 `report` has one line per node: `data`, `data + zod` or `zod`, and for the last
 two, why. Nothing is dropped without a line.
@@ -537,7 +570,7 @@ What the plugin has that this crate does not: spec generation, layout-file Obser
    exactly-one) and schemas that contain themselves are data; the rest is asked of Zod as
    a `Refine Value`; `report` says which. An oracle test holds every verdict to Zod's.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens in Ampere and recon is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), everything that changes the value (`default`, `transform`, `coerce`), and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
+**Next (honest):** `#[when(P, shape(scalar\|array))]` (auth 2.2 one string / 2.3.1 list); `#[unique]`; AReq `eq_field` (joined photo); live Observe; a language-owned layout-file reader and phone book. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens in Ampere and recon is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. A branch that cannot run for a reason the walk does not read (`if true`, a `for` over a range that is never empty) is still a path. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, leftover-12 as `one_of("09")` (that is not the 2.2 set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting Ampere `map()`.
 

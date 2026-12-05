@@ -1,8 +1,9 @@
 // Zod → Tiny. Two promises, and Zod itself is the judge of both:
 //   never Fail a value Zod accepts; never pass a rule over in silence.
 import assert from 'node:assert/strict'
+import { inspect } from 'node:util'
 import { z } from 'zod'
-import { fromZod } from './index.mjs'
+import { alters, fromZod } from './index.mjs'
 
 const tests = []
 const test = (name, fn) => tests.push([name, fn])
@@ -21,7 +22,8 @@ test('a rule Tiny has no data for is still enforced, by asking Zod', () => {
   // A transform changes the value, so it is not a region. Zod is asked
   // whether the value going in is accepted.
   const tiny = fromZod(z.string().transform((s) => s.length))
-  assert.deepEqual(landed(tiny), { '(root) pipe': 'zod' })
+  // The string part is data; the function is Zod's to run.
+  assert.deepEqual(landed(tiny), { '(root) pipe': 'data', '(root) string': 'data', '(root) transform': 'zod' })
   assert.deepEqual(tiny.check('seven').findings, [])
   assert.deepEqual(kinds(tiny.check(7)), ['fail'])
 })
@@ -445,6 +447,141 @@ test('z.lazy is the schema it names, and may name itself', () => {
   assert.ok(kinds(cut.check({ next: { next: 5 } })).includes('fail'))
 })
 
+// ---- what Zod changes: default, catch, pipe, transform, coerce
+
+test('going in: a default, a catch and a pipe are read as data', () => {
+  const tiny = fromZod(z.object({
+    tag: z.string().min(2).default('none'),
+    any: z.string().catch('x'),
+    both: z.string().pipe(z.string().max(3)),
+    len: z.string().transform((s) => s.length),
+  }))
+  const where = landed(tiny)
+  assert.equal(where['tag default'], 'data')
+  assert.equal(where['any catch'], 'data')
+  assert.equal(where['both pipe'], 'data')
+  assert.equal(where['len transform'], 'zod', 'only the function is asked of Zod')
+  assert.deepEqual(tiny.check({ any: 5, both: 'ab', len: 'x' }).findings, [], 'tag may be missing; a catch takes anything')
+  const bad = tiny.check({ tag: 'a', both: 'abcd', len: 5 })
+  assert.deepEqual(bad.findings.filter((f) => f.kind === 'fail').map((f) => f.path), ['tag', 'both', 'len'])
+  assert.match(bad.findings.find((f) => f.path === 'both').message, /length 4, over 3/)
+})
+
+test('going in: a missing key takes the default, and the default must pass', () => {
+  const bad = z.object({ x: z.string().prefault(5) })
+  assert.equal(bad.safeParse({}).success, false, 'Zod parses the prefault, and 5 is not a string')
+  assert.deepEqual(kinds(fromZod(bad).check({})), ['fail'])
+  assert.deepEqual(fromZod(z.object({ x: z.string().prefault('ok') })).check({}).findings, [])
+})
+
+test('coming out: a default is always there, a coercion is its kind, and a plain object has no other names', () => {
+  const S = z.object({ tag: z.string().default('none'), n: z.coerce.number().min(1), name: z.string() })
+  const out = fromZod(S, { io: 'output' })
+  assert.equal(out.io, 'output')
+  assert.deepEqual(out.check({ tag: 'none', n: 5, name: 'Ada' }).findings, [])
+  const paths = (v) => [...new Set(out.check(v).findings.filter((f) => f.kind === 'fail').map((f) => f.path))]
+  assert.deepEqual(paths({ n: 5, name: 'Ada' }), ['tag'], 'coming out, the default has filled it')
+  assert.deepEqual(paths({ tag: 'none', n: '5', name: 'Ada' }), ['n'], 'coming out, a coerced number is a number')
+  assert.deepEqual(paths({ tag: 'none', n: 0, name: 'Ada' }), ['n'])
+  assert.deepEqual(paths({ tag: 'none', n: 5, name: 'Ada', extra: 1 }), ['extra'], 'Zod drops names it does not list')
+  // and going in, every one of those is fine
+  const into = fromZod(S)
+  assert.deepEqual(into.check({ n: '5', name: 'Ada', extra: 1 }).findings, [])
+})
+
+test('coming out: a transform is whatever it returns, and a pipe after it is data', () => {
+  const S = z.object({
+    len: z.string().transform((s) => s.length),
+    age: z.string().transform(Number).pipe(z.number().min(18)),
+    short: z.string().trim().max(3),
+  })
+  const out = fromZod(S, { io: 'output' })
+  assert.equal(landed(out)['len pipe'], 'part not checked', 'nothing to check: a function may return anything')
+  assert.deepEqual(out.check({ len: 'anything', age: 20, short: 'abc' }).findings, [])
+  const f = out.check({ len: 1, age: 15, short: ' abcd ' }).findings.filter((x) => x.kind === 'fail')
+  assert.deepEqual(f.map((x) => x.path), ['age', 'short'])
+  assert.match(f[0].message, /= 15, not >= 18/, 'read as data, and said as data')
+  // a rewriting check starts the value afresh: `.trim()` comes before `.max(3)`, so only max holds
+  assert.deepEqual(out.check({ len: 1, age: 20, short: ' a ' }).findings, [])
+})
+
+test('Observe, run by Zod: what comes out, from what is seen going in', () => {
+  const S = z.object({
+    age: z.string().transform(Number).pipe(z.number().min(18)),
+    tag: z.string().default('none'),
+    name: z.string().trim(),
+    n: z.coerce.number(),
+  })
+  const out = fromZod(S, { io: 'output' })
+  // A static walk saw only `age = "15"`. Zod runs on it; 15 is what comes out, and it is under 18.
+  const seen = out.observeOutput({ age: '15' })
+  assert.deepEqual(seen.seen, {}, 'Zod rejects "15": there is no output for it')
+  const ok = out.observeOutput({ age: '20', name: '  Ada ', n: '7', tag: null })
+  assert.deepEqual(ok.seen, { age: 20, name: 'Ada', n: 7, tag: 'none' }, 'each part run, and the default filled in for a tag known to be absent')
+  assert.deepEqual(out.checkObserved(ok.seen, ok.unknown).findings.filter((f) => f.kind === 'fail'), [])
+  // Not seen at all, a defaulted field still comes out: there, value not known.
+  const later = out.observeOutput({ age: '20' })
+  assert.ok(later.unknown.includes('tag'))
+  assert.ok(!later.unknown.includes('n'), 'a coercion that was not seen may not come out at all')
+  // A part that was there and unread stays unread.
+  assert.ok(out.observeOutput({ age: '20' }, ['name']).seen.name === undefined)
+})
+
+test('coming out: a value Zod hands back is never failed', () => {
+  let checked = 0
+  for (const [name, schema] of Object.entries(SCHEMAS)) {
+    const out = fromZod(schema, { io: 'output' })
+    for (const value of VALUES) {
+      let r
+      try {
+        r = schema.safeParse(value)
+      } catch {
+        continue
+      }
+      if (!r.success) continue
+      const result = out.check(r.data)
+      const fails = result.findings.filter((f) => f.kind === 'fail')
+      if (fails.length) assert.fail(`${name}: Zod handed back ${inspect(r.data)} and Tiny failed it: ${inspect(fails)}`)
+      checked++
+    }
+  }
+  assert.ok(checked > 1000, `only ${checked} outputs checked`)
+  console.log(`       ${checked} values Zod handed back, none failed coming out`)
+})
+
+test('Observe, run by Zod, gives what Zod gives on a value seen whole', () => {
+  let compared = 0
+  for (const [name, schema] of Object.entries(SCHEMAS)) {
+    const out = fromZod(schema, { io: 'output' })
+    for (const value of VALUES) {
+      // whole: a scalar or a list of scalars, which an observation can carry in full
+      const flat = (v) => v !== null && v !== undefined && (typeof v !== 'object' || (Array.isArray(v) && v.every((x) => x !== null && typeof x !== 'object' && x !== undefined)))
+      if (!flat(value) || typeof value === 'bigint' || typeof value === 'function' || (typeof value === 'number' && !Number.isFinite(value))) continue
+      let r
+      try {
+        r = schema.safeParse(value)
+      } catch {
+        continue
+      }
+      const { seen, unknown } = out.observeOutput(value)
+      if (r.success && flat(r.data)) {
+        // What a photo cannot carry (half a surrogate pair) is there and unread.
+        if (unknown.length) assert.deepEqual([seen, unknown], [undefined, ['']], `${name} on ${JSON.stringify(value)}`)
+        else assert.deepEqual(seen, r.data, `${name} on ${JSON.stringify(value)}`)
+        compared++
+      }
+      // Rejected: a schema that changes the value has no output for it; one that
+      // changes nothing passes the value through, for the checks to judge.
+      if (!r.success) {
+        const expected = alters(schema) ? undefined : value
+        assert.deepEqual(seen, expected, `${name} on ${JSON.stringify(value)}: rejected`)
+      }
+    }
+  }
+  assert.ok(compared > 300, `only ${compared} compared`)
+  console.log(`       ${compared} outputs of Observe, run by Zod, equal to Zod's`)
+})
+
 // ---- step 4: never lose a rule.
 
 test('the refines Zod\'s own JSON Schema export drops are kept', () => {
@@ -554,6 +691,18 @@ const SCHEMAS = {
   email: z.email(),
   number: z.number().min(5),
   'key any': z.object({ x: z.any() }),
+  'key prefault bad': z.object({ x: z.string().prefault(5) }),
+  'key prefault': z.object({ x: z.string().min(2).prefault('ok') }),
+  'catch object': z.object({ kind: z.enum(['hi', 'bye']).catch('hi'), n: z.number().catch(0) }),
+  'pipe to schema': z.string().pipe(z.string().max(3)),
+  'pipe object': z.object({ kind: z.enum(['hi', 'bye']) }).pipe(z.object({ kind: z.literal('hi') })),
+  'transform pipe': z.string().transform(Number).pipe(z.number().min(5)),
+  'transform object': z.object({ a: z.string().transform((s) => s.length) }),
+  preprocess: z.preprocess((x) => (typeof x === 'string' ? x.trim() : x), z.string().min(2)),
+  'coerce min': z.coerce.number().min(5),
+  'coerce boolean': z.coerce.boolean(),
+  'trim then max': z.object({ s: z.string().trim().max(3) }),
+  'default in tuple': z.tuple([z.string(), z.number().default(1)]),
   'key unknown': z.object({ x: z.unknown() }),
   'key undefined': z.object({ x: z.undefined() }),
   'key default': z.object({ x: z.string().default('d') }),
