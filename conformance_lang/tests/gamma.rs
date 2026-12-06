@@ -17,9 +17,9 @@
 //! answer to those.
 
 use conformance_lang::{
-    absent, defined, each, eval_schema, is, length, one_of, one_of_atoms, or_absent, pred_defined,
-    pred_eq, pred_in, pred_not, refine, shape, unique, when, AbsVal, Field, FindingKind, Form,
-    Invariant, Kind, Locator, Predicate, Schema, ValueCtx,
+    absent, defined, each, eq_field, eval_schema, is, length, one_of, one_of_atoms, or_absent,
+    pred_defined, pred_eq, pred_in, pred_not, refine, shape, unique, when, AbsVal, Field,
+    FindingKind, Form, Invariant, Kind, Locator, Predicate, Schema, ValueCtx,
 };
 
 /// A real value of one field: a string, or not there.
@@ -175,6 +175,9 @@ fn rules() -> Vec<(&'static str, Invariant)> {
         ("any(all(is(string), length(max 2)), is(null))", any(vec![all(vec![is(Kind::String), length(None, Some(2))]), is(Kind::Null)])),
         ("when(kind == hi, length(min 3))", when(is_hi(), length(Some(3), None))),
         ("each(is(string))", each(is(Kind::String))),
+        ("eq_field(kind)", eq_field("kind")),
+        ("when(kind == hi, eq_field(kind))", when(is_hi(), eq_field("kind"))),
+        ("any(eq_field(kind), absent)", any(vec![eq_field("kind"), absent()])),
     ]
 }
 

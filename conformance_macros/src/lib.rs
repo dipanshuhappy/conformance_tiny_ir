@@ -1499,6 +1499,7 @@ fn quote_inv(inv: &Invariant) -> proc_macro2::TokenStream {
             let rule = quote_inv(rule);
             quote! { ::conformance_lang::item(#at, #rule) }
         }
+        Invariant::EqField(other) => quote! { ::conformance_lang::eq_field(#other) },
         Invariant::Shape(form) => {
             let form = match form {
                 Form::Scalar => quote! { Scalar },

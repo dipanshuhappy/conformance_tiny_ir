@@ -2,10 +2,10 @@
 //! whole. One message runs through every test: `{ kind, name, max }`.
 
 use conformance_lang::{
-    absent, defined, each, each_from, eval_schema, is, item, length, multiple_of, nested, one_of,
-    one_of_atoms, or_absent, pred_eq, range, refine, refine_on, refine_score, shape, undecidable,
-    unique, when, AbsVal, Atom, Field, FindingKind, Form, Invariant, Kind, Locator, Range, Rule,
-    Schema, Value, ValueCtx,
+    absent, defined, each, each_from, eq_field, eval_schema, is, item, length, multiple_of, nested,
+    one_of, one_of_atoms, or_absent, pred_eq, range, refine, refine_on, refine_score, shape,
+    undecidable, unique, when, AbsVal, Atom, Field, FindingKind, Form, Invariant, Kind, Locator,
+    Range, Rule, Schema, Value, ValueCtx,
 };
 
 fn field(name: &str, invariants: Vec<Invariant>) -> Field {
@@ -582,4 +582,126 @@ fn a_rule_that_never_reaches_the_value_is_cut_off() {
     assert_eq!(on(knot.used(), AbsVal::known("x")), CANNOT_TELL);
     // a rule nobody gave a body to is the same: nothing to score with
     assert_eq!(on(Rule::named("Empty").used(), AbsVal::known("x")), CANNOT_TELL);
+}
+
+// ---- eq_field: one slot equals another place in the same photo
+
+/// `(fails, cannot tell)` for `name eq_field(other)` on a two-field photo.
+fn eq_on(name_val: AbsVal, other: &str, other_val: Option<AbsVal>) -> (usize, usize) {
+    let s = schema(vec![
+        field("name", vec![eq_field(other)]),
+        field("kind", vec![]),
+    ]);
+    let mut ctx = ValueCtx::default().seen("name", name_val);
+    if let Some(v) = other_val {
+        ctx = ctx.seen("kind", v);
+    }
+    let (fails, open) = score(&s, &ctx);
+    (fails.len(), open.len())
+}
+
+#[test]
+fn equal_passes_and_unequal_fails_with_kinds_kept_apart() {
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", Some(AbsVal::known("hi"))), PASS);
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", Some(AbsVal::known("bye"))), FAIL);
+    assert_eq!(eq_on(AbsVal::num(5.0), "kind", Some(AbsVal::num(5.0))), PASS);
+    // 5 is not the "5" that spells it
+    assert_eq!(eq_on(AbsVal::num(5.0), "kind", Some(AbsVal::known("5"))), FAIL);
+    // both not there is equal; one there is not
+    assert_eq!(eq_on(AbsVal::Absent, "kind", Some(AbsVal::Absent)), PASS);
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", Some(AbsVal::Absent)), FAIL);
+    assert_eq!(eq_on(AbsVal::Absent, "kind", Some(AbsVal::known("hi"))), FAIL);
+}
+
+#[test]
+fn a_hole_on_either_side_is_undecidable_never_a_guess() {
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", Some(AbsVal::Unknown)), CANNOT_TELL);
+    assert_eq!(eq_on(AbsVal::Unknown, "kind", Some(AbsVal::known("hi"))), CANNOT_TELL);
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", None), CANNOT_TELL, "the other side unobserved");
+    assert_eq!(eq_on(AbsVal::known("hi"), "nowhere", None), CANNOT_TELL);
+}
+
+/// Each member of a `OneOf` really happens on some path: one unequal pair on
+/// a real path is a Fail, and equality must hold on every path to pass.
+#[test]
+fn a_one_of_on_either_side_is_paths_not_a_set() {
+    let both = |a: &[&str], b: &[&str]| {
+        eq_on(
+            AbsVal::OneOf(a.iter().map(|s| s.to_string()).collect()),
+            "kind",
+            Some(AbsVal::OneOf(b.iter().map(|s| s.to_string()).collect())),
+        )
+    };
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", Some(AbsVal::OneOf(["hi".into()].into()))), PASS);
+    assert_eq!(eq_on(AbsVal::known("hi"), "kind", Some(AbsVal::OneOf(["hi".into(), "bye".into()].into()))), FAIL);
+    assert_eq!(both(&["hi"], &["hi"]), PASS);
+    assert_eq!(both(&["hi", "bye"], &["hi", "bye"]), FAIL, "the (hi, bye) path really runs");
+}
+
+#[test]
+fn records_compare_whole_and_an_observed_record_cannot_claim_equality() {
+    let whole = |code: &str| AbsVal::Whole(msg(&[("code", AbsVal::known(code))]));
+    assert_eq!(eq_on(whole("05"), "kind", Some(whole("05"))), PASS);
+    assert_eq!(eq_on(whole("05"), "kind", Some(whole("06"))), FAIL);
+    let seen = AbsVal::Record(msg(&[("code", AbsVal::known("05"))]));
+    assert_eq!(eq_on(seen, "kind", Some(whole("05"))), CANNOT_TELL, "unseen names may differ");
+}
+
+/// The other side is a dotted path: into a record member, through a flat key
+/// that itself contains dots, and into a `Whole` whose missing member is
+/// Absent — not unobserved.
+#[test]
+fn the_other_side_may_be_a_path_into_the_photo() {
+    let pk = |s: &str| AbsVal::known(s);
+    let acct = |owner: &str| AbsVal::Whole(msg(&[("pubkey", pk(owner))]));
+    let s = schema(vec![
+        field("maker", vec![eq_field("accounts.maker.pubkey")]),
+        field("accounts.maker", vec![]),
+    ]);
+    let ctx = ValueCtx::default()
+        .seen("maker", pk("A1"))
+        .seen("accounts.maker", acct("A1"));
+    assert_eq!(score(&s, &ctx), (vec![], vec![]));
+    let ctx = ValueCtx::default()
+        .seen("maker", pk("A1"))
+        .seen("accounts.maker", acct("B2"));
+    let (fails, _) = score(&s, &ctx);
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    assert!(fails[0].starts_with("maker"), "{fails:?}");
+    // a Whole without the member: surely not there — unequal to a present value
+    let ctx = ValueCtx::default()
+        .seen("maker", pk("A1"))
+        .seen("accounts.maker", AbsVal::Whole(msg(&[])));
+    assert_eq!(score(&s, &ctx).0.len(), 1);
+    // an observed record without the member: not looked at
+    let ctx = ValueCtx::default()
+        .seen("maker", pk("A1"))
+        .seen("accounts.maker", AbsVal::Record(msg(&[])));
+    let (fails, open) = score(&s, &ctx);
+    assert!(fails.is_empty() && open.len() == 1, "{fails:?} {open:?}");
+    // descending into a scalar: a string surely has no member
+    let ctx = ValueCtx::default()
+        .seen("maker", pk("A1"))
+        .seen("accounts.maker", pk("A1"));
+    assert_eq!(score(&s, &ctx).0.len(), 1, "A1 has no .pubkey, which is not there, which is unequal");
+}
+
+/// The scored side resolves the same way: a Field may name a dotted place.
+#[test]
+fn the_scored_slot_may_be_a_dotted_place_too() {
+    let s = schema(vec![field(
+        "accounts.escrow.maker",
+        vec![eq_field("accounts.maker.pubkey")],
+    )]);
+    let escrow = |maker: &str| AbsVal::Whole(msg(&[("maker", AbsVal::known(maker))]));
+    let acct = |pk: &str| AbsVal::Whole(msg(&[("pubkey", AbsVal::known(pk))]));
+    let photo = |m: &str, p: &str| {
+        ValueCtx::default()
+            .seen("accounts.escrow", escrow(m))
+            .seen("accounts.maker", acct(p))
+    };
+    assert_eq!(score(&s, &photo("A1", "A1")), (vec![], vec![]));
+    let (fails, _) = score(&s, &photo("A1", "B2"));
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    assert!(fails[0].contains("accounts.escrow.maker"), "{fails:?}");
 }

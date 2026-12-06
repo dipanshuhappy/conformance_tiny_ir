@@ -164,6 +164,13 @@ pub fn each_from(from: usize, rule: impl Into<Invariant>) -> Invariant {
     }
 }
 
+/// This slot equals the photo's value at `other` — a dotted path. Pass only
+/// when every real pair is equal; one unequal pair on a real path is a Fail;
+/// Absent equals Absent; a hole on either side is Undecidable.
+pub fn eq_field(other: &str) -> Invariant {
+    Invariant::EqField(other.into())
+}
+
 /// A list, and `rule` on the item at place `at` (from 0).
 pub fn item(at: usize, rule: impl Into<Invariant>) -> Invariant {
     Invariant::Item(at, Box::new(rule.into()))

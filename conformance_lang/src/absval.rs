@@ -124,7 +124,7 @@ impl Value {
     /// The photo as a value — when it is one. A photo with a hole in it is not
     /// a value, and that is Undecidable: a validator run on part of a record
     /// would Fail what was merely not seen.
-    fn of(val: &AbsVal) -> Result<Value, String> {
+    pub(crate) fn of(val: &AbsVal) -> Result<Value, String> {
         Ok(match val {
             AbsVal::Known(a) => Value::Atom(a.clone()),
             AbsVal::Array(xs) => Value::List(xs.iter().map(Value::of).collect::<Result<_, _>>()?),

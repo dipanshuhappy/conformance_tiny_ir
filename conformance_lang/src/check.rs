@@ -274,6 +274,7 @@ pub fn eval_invariant(ctx: &ValueCtx, field: &Field, prop: &Invariant) -> Result
         Invariant::Item(at, rule) => {
             eval_items(ctx, field, "item", |items| eval_place(ctx, field, items, *at, rule))
         }
+        Invariant::EqField(other) => eval_eq_field(ctx, &field.name, other),
         Invariant::Unique => eval_unique(ctx, &field.name),
         Invariant::Shape(form) => eval_shape(ctx, &field.name, *form),
         Invariant::At(expected) => {
@@ -481,6 +482,108 @@ fn eval_place(
         items.get(at).cloned().unwrap_or(AbsVal::Absent),
     );
     eval_invariant(&here, &slot, rule)
+}
+
+/// What a dotted path finds in the photo.
+enum Resolved {
+    Val(AbsVal),
+    /// Nobody looked: not a value, and not known to be absent.
+    Unobserved,
+}
+
+/// Resolve a dotted path: the longest flat key that matches, then down
+/// through records. A `Whole` without the member surely lacks it; an observed
+/// `Record` without it was not looked at; a scalar or a list surely has no
+/// named member at all.
+fn resolve_path(ctx: &ValueCtx, path: &str) -> Resolved {
+    let segs: Vec<&str> = path.split('.').collect();
+    for cut in (1..=segs.len()).rev() {
+        let key = segs[..cut].join(".");
+        let Some(found) = ctx.read(&key) else { continue };
+        let mut cur = found.clone();
+        for seg in &segs[cut..] {
+            cur = match cur {
+                AbsVal::Whole(m) => m.get(*seg).cloned().unwrap_or(AbsVal::Absent),
+                AbsVal::Record(m) => match m.get(*seg) {
+                    Some(v) => v.clone(),
+                    None => return Resolved::Unobserved,
+                },
+                AbsVal::Unknown => return Resolved::Val(AbsVal::Unknown),
+                // a scalar, a list, or nothing: surely no member of this name
+                AbsVal::Known(_) | AbsVal::Array(_) | AbsVal::OneOf(_) | AbsVal::Absent => {
+                    return Resolved::Val(AbsVal::Absent)
+                }
+            };
+        }
+        return Resolved::Val(cur);
+    }
+    if ctx.whole {
+        Resolved::Val(AbsVal::Absent)
+    } else {
+        Resolved::Unobserved
+    }
+}
+
+/// This slot equals the photo's value at `other`. A `OneOf` on either side is
+/// paths, not a set: every pair of members must be equal to pass, and one
+/// unequal pair — each member really happens — is a Fail.
+fn eval_eq_field(ctx: &ValueCtx, name: &str, other: &str) -> Result<(), EvalError> {
+    let left = match resolve_path(ctx, name) {
+        Resolved::Val(v) => v,
+        Resolved::Unobserved => {
+            return Err(EvalError::Undecidable(format!(
+                "Invariant eq_field: `{name}` unobserved"
+            )))
+        }
+    };
+    let right = match resolve_path(ctx, other) {
+        Resolved::Val(v) => v,
+        Resolved::Unobserved => {
+            return Err(EvalError::Undecidable(format!(
+                "Invariant eq_field: `{other}` unobserved"
+            )))
+        }
+    };
+    let sides = |v: AbsVal| -> Vec<AbsVal> {
+        match v {
+            AbsVal::OneOf(set) => set.into_iter().map(AbsVal::known).collect(),
+            v => vec![v],
+        }
+    };
+    let mut answers = Vec::new();
+    for l in sides(left) {
+        for r in sides(right.clone()) {
+            answers.push(eq_pair(name, other, &l, &r));
+        }
+    }
+    all_of(answers)
+}
+
+fn eq_pair(name: &str, other: &str, l: &AbsVal, r: &AbsVal) -> Result<(), EvalError> {
+    match (l, r) {
+        (AbsVal::Unknown, _) | (_, AbsVal::Unknown) => Err(EvalError::Undecidable(format!(
+            "Invariant eq_field on `{name}`: a side is Unknown"
+        ))),
+        (AbsVal::Absent, AbsVal::Absent) => Ok(()),
+        (AbsVal::Absent, _) | (_, AbsVal::Absent) => Err(EvalError::Fail(format!(
+            "Invariant eq_field failed: one of `{name}` and `{other}` is absent"
+        ))),
+        _ => {
+            let read = |v: &AbsVal, at: &str| {
+                crate::absval::Value::of(v).map_err(|why| {
+                    EvalError::Undecidable(format!("Invariant eq_field on `{at}`: {why}"))
+                })
+            };
+            let (lv, rv) = (read(l, name)?, read(r, other)?);
+            if lv == rv {
+                Ok(())
+            } else {
+                Err(EvalError::Fail(format!(
+                    "Invariant eq_field failed: `{name}` = {lv:?}, but `{other}` = {rv:?}"
+                )))
+            }
+        }
+    }
 }
 
 /// Every one of these must hold. The answers combine by one law, and it does

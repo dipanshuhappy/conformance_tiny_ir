@@ -125,6 +125,8 @@ pub enum InvData {
     Use(String),
     /// A list, and this rule on the item at one place.
     Item(usize, Box<InvData>),
+    /// This slot equals the photo's value at a dotted path.
+    EqField(String),
     At(usize),
     Width(usize),
     When {
@@ -324,6 +326,7 @@ fn lower(inv: InvData, refines: &Names<'_>, site: &Site<'_>) -> Result<Invariant
             }
         },
         InvData::Item(at, rule) => Invariant::Item(at, Box::new(lower(*rule, refines, site)?)),
+        InvData::EqField(other) => Invariant::EqField(other),
         InvData::When { pred, then } => Invariant::When {
             pred,
             then: Box::new(lower(*then, refines, site)?),

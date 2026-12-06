@@ -165,6 +165,10 @@ pub enum Invariant {
     /// A list, and this rule on the item at one place. A place past the end
     /// of the list is Absent.
     Item(usize, Box<Invariant>),
+    /// This slot equals another place in the same photo, named by a dotted
+    /// path. Both sides resolve alike: a flat key first (the longest that
+    /// matches), then down through records.
+    EqField(String),
     /// Geometry: 1-based start.
     At(usize),
     /// Geometry: width in characters.
