@@ -178,6 +178,8 @@ fn rules() -> Vec<(&'static str, Invariant)> {
         ("eq_field(kind)", eq_field("kind")),
         ("when(kind == hi, eq_field(kind))", when(is_hi(), eq_field("kind"))),
         ("any(eq_field(kind), absent)", any(vec![eq_field("kind"), absent()])),
+        ("le_field(kind)", conformance_lang::le_field("kind")),
+        ("when(defined(kind), lt_field(kind))", when(pred_defined("kind"), conformance_lang::lt_field("kind"))),
     ]
 }
 

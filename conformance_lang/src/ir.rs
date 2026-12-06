@@ -165,10 +165,11 @@ pub enum Invariant {
     /// A list, and this rule on the item at one place. A place past the end
     /// of the list is Absent.
     Item(usize, Box<Invariant>),
-    /// This slot equals another place in the same photo, named by a dotted
-    /// path. Both sides resolve alike: a flat key first (the longest that
-    /// matches), then down through records.
-    EqField(String),
+    /// This slot compared to another place in the same photo, named by a
+    /// dotted path. Both sides resolve alike: a flat key first (the longest
+    /// that matches), then down through records. `Eq` compares values of any
+    /// kind; the ordered ops are about numbers and nothing else.
+    CmpField(CmpOp, String),
     /// Geometry: 1-based start.
     At(usize),
     /// Geometry: width in characters.
@@ -238,6 +239,20 @@ pub enum Form {
     Scalar,
     Array,
     Record,
+}
+
+/// How one slot stands to another place. `Eq` is of values; the rest are of
+/// numbers — order is a fact about numbers, and "11" < "3" as text is exactly
+/// the wrong verdict the kinds law forbids.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub enum CmpOp {
+    Eq,
+    Le,
+    Lt,
+    Ge,
+    Gt,
 }
 
 /// The kind of one scalar. An `Integer` is a number a JS number holds exactly.

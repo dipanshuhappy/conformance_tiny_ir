@@ -1861,6 +1861,7 @@ fn there(fact: Fact) -> Fact {
 fn abs_fact(val: AbsVal) -> Fact {
     match val {
         AbsVal::Known(Atom::Str(s)) => Fact::Lit(s),
+        AbsVal::Known(Atom::Num(n)) => Fact::Num(n),
         // A `Fact` is what Unfold reads off Rust source, and it reads strings.
         // It has no name for another kind of scalar, so that stays Unknown.
         AbsVal::Known(_) => Fact::Unknown,

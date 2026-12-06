@@ -25,13 +25,13 @@ pub use check::{
 };
 pub use frontend::{BuildError, FieldData, InvData, Refines, RewriteData, SchemaData};
 pub use ir::{
-    Compose, Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, RefineFn, Rewrite,
-    Rule, Schema, ValueCtx, WireMeta,
+    CmpOp, Compose, Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, RefineFn,
+    Rewrite, Rule, Schema, ValueCtx, WireMeta,
 };
 pub use observe::{observe, Fact, WireFragment};
 pub use stdlib::{
-    absent, all, at, defined, each, each_from, eq_field, is, item, length, matches, multiple_of,
-    nested, one_of,
+    absent, all, at, defined, each, each_from, eq_field, ge_field, gt_field, is, item, le_field,
+    length, lt_field, matches, multiple_of, nested, one_of,
     one_of_atoms, or_absent, pred_defined, pred_eq, pred_in, range, BadStep,
     pred_not, refine, refine_on, refine_score, refine_score_on, rewrite, shape, unique, when, width,
 };

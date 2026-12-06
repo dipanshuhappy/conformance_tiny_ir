@@ -274,7 +274,7 @@ pub fn eval_invariant(ctx: &ValueCtx, field: &Field, prop: &Invariant) -> Result
         Invariant::Item(at, rule) => {
             eval_items(ctx, field, "item", |items| eval_place(ctx, field, items, *at, rule))
         }
-        Invariant::EqField(other) => eval_eq_field(ctx, &field.name, other),
+        Invariant::CmpField(op, other) => eval_cmp_field(ctx, &field.name, *op, other),
         Invariant::Unique => eval_unique(ctx, &field.name),
         Invariant::Shape(form) => eval_shape(ctx, &field.name, *form),
         Invariant::At(expected) => {
@@ -524,10 +524,15 @@ fn resolve_path(ctx: &ValueCtx, path: &str) -> Resolved {
     }
 }
 
-/// This slot equals the photo's value at `other`. A `OneOf` on either side is
-/// paths, not a set: every pair of members must be equal to pass, and one
-/// unequal pair — each member really happens — is a Fail.
-fn eval_eq_field(ctx: &ValueCtx, name: &str, other: &str) -> Result<(), EvalError> {
+/// This slot compared to the photo's value at `other`. A `OneOf` on either
+/// side is paths, not a set: the comparison must hold on every pair of members
+/// to pass, and one failing pair — each member really happens — is a Fail.
+fn eval_cmp_field(
+    ctx: &ValueCtx,
+    name: &str,
+    op: crate::ir::CmpOp,
+    other: &str,
+) -> Result<(), EvalError> {
     let left = match resolve_path(ctx, name) {
         Resolved::Val(v) => v,
         Resolved::Unobserved => {
@@ -553,10 +558,55 @@ fn eval_eq_field(ctx: &ValueCtx, name: &str, other: &str) -> Result<(), EvalErro
     let mut answers = Vec::new();
     for l in sides(left) {
         for r in sides(right.clone()) {
-            answers.push(eq_pair(name, other, &l, &r));
+            answers.push(match op {
+                crate::ir::CmpOp::Eq => eq_pair(name, other, &l, &r),
+                op => ordered_pair(name, other, op, &l, &r),
+            });
         }
     }
     all_of(answers)
+}
+
+/// Order is a fact about numbers. A hole is a hole; everything else that is
+/// not a number — a string, a boolean, nothing at all — has no place in an
+/// order, and that is Known.
+fn ordered_pair(
+    name: &str,
+    other: &str,
+    op: crate::ir::CmpOp,
+    l: &AbsVal,
+    r: &AbsVal,
+) -> Result<(), EvalError> {
+    use crate::ir::CmpOp;
+    if matches!(l, AbsVal::Unknown) || matches!(r, AbsVal::Unknown) {
+        return Err(EvalError::Undecidable(format!(
+            "Invariant cmp_field on `{name}`: a side is Unknown"
+        )));
+    }
+    let number = |v: &AbsVal, at: &str| match v {
+        AbsVal::Known(crate::absval::Atom::Num(n)) => Ok(*n),
+        AbsVal::Absent => Err(EvalError::Fail(format!(
+            "Invariant cmp_field failed: `{at}` is absent, which has no place in an order"
+        ))),
+        other_val => Err(EvalError::Fail(format!(
+            "Invariant cmp_field failed: `{at}` = {other_val:?}, not a number"
+        ))),
+    };
+    let (a, b) = (number(l, name)?, number(r, other)?);
+    let (holds, sign) = match op {
+        CmpOp::Le => (a <= b, "<="),
+        CmpOp::Lt => (a < b, "<"),
+        CmpOp::Ge => (a >= b, ">="),
+        CmpOp::Gt => (a > b, ">"),
+        CmpOp::Eq => unreachable!("Eq takes the equality path"),
+    };
+    if holds {
+        Ok(())
+    } else {
+        Err(EvalError::Fail(format!(
+            "Invariant cmp_field failed: `{name}` = {a}, not {sign} `{other}` = {b}"
+        )))
+    }
 }
 
 fn eq_pair(name: &str, other: &str, l: &AbsVal, r: &AbsVal) -> Result<(), EvalError> {

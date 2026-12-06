@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::absval::Atom;
 use crate::ir::{
-    Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, Rewrite, Rule, Schema,
+    CmpOp, Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, Rewrite, Rule, Schema,
     WireMeta,
 };
 use crate::stdlib::{is, length, matches, multiple_of, one_of_atoms, range};
@@ -127,6 +127,11 @@ pub enum InvData {
     Item(usize, Box<InvData>),
     /// This slot equals the photo's value at a dotted path.
     EqField(String),
+    /// This slot ≤ / < / ≥ / > the photo's number at a dotted path.
+    LeField(String),
+    LtField(String),
+    GeField(String),
+    GtField(String),
     At(usize),
     Width(usize),
     When {
@@ -326,7 +331,11 @@ fn lower(inv: InvData, refines: &Names<'_>, site: &Site<'_>) -> Result<Invariant
             }
         },
         InvData::Item(at, rule) => Invariant::Item(at, Box::new(lower(*rule, refines, site)?)),
-        InvData::EqField(other) => Invariant::EqField(other),
+        InvData::EqField(other) => Invariant::CmpField(CmpOp::Eq, other),
+        InvData::LeField(other) => Invariant::CmpField(CmpOp::Le, other),
+        InvData::LtField(other) => Invariant::CmpField(CmpOp::Lt, other),
+        InvData::GeField(other) => Invariant::CmpField(CmpOp::Ge, other),
+        InvData::GtField(other) => Invariant::CmpField(CmpOp::Gt, other),
         InvData::When { pred, then } => Invariant::When {
             pred,
             then: Box::new(lower(*then, refines, site)?),

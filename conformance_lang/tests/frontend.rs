@@ -376,6 +376,18 @@ fn one_and_each_from_are_written_as_json() {
     assert_eq!(pair(V::known("a"), V::known("a")), "pass");
     assert_eq!(pair(V::known("a"), V::known("b")), "fail");
     assert_eq!(pair(V::known("a"), V::Unknown), "cannot tell");
+    let le = r#"{"leField":"kind"}"#;
+    let ordered = |x: conformance_lang::AbsVal, k: conformance_lang::AbsVal| {
+        let schema = built(&format!(
+            r#"{{"name":"User","fields":[{{"name":"x","locator":{{"path":"x"}},"invariants":[{le}]}},{{"name":"kind","locator":{{"path":"kind"}},"invariants":[]}}]}}"#
+        ))
+        .unwrap();
+        let ctx = ValueCtx::default().seen("x", x).seen("kind", k);
+        let report = eval_schema(&schema, &ctx, None);
+        if report.fails().next().is_some() { "fail" } else if report.findings.is_empty() { "pass" } else { "cannot tell" }
+    };
+    assert_eq!(ordered(V::num(2.0), V::num(3.0)), "pass");
+    assert_eq!(ordered(V::num(4.0), V::num(3.0)), "fail");
     let tail = r#"{"eachFrom":[1,{"is":"number"}]}"#;
     assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::num(1.0)])), "pass");
     assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::known("b")])), "fail");

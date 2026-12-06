@@ -59,6 +59,7 @@ impl WireFragment {
 fn fact_abs(fact: Fact) -> Option<AbsVal> {
     Some(match fact {
         Fact::Lit(s) => AbsVal::known(s),
+        Fact::Num(n) => AbsVal::num(n),
         Fact::Absent => AbsVal::Absent,
         Fact::Unknown => AbsVal::Unknown,
         Fact::Unobserved => return None,
@@ -80,9 +81,12 @@ fn fact_abs(fact: Fact) -> Option<AbsVal> {
 }
 
 /// One write into a `ValueCtx`. Unfold, layout, and fingers all emit these.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Fact {
     Lit(String),
+    /// A number, as a number. A camera that decodes an integer that enters an
+    /// order must say so: the digits as text would order wrongly.
+    Num(f64),
     Absent,
     /// Some value that **is there**; which one is not known.
     Unknown,
@@ -100,6 +104,7 @@ impl ValueCtx {
     pub fn put(self, field: &str, fact: Fact) -> Self {
         match fact {
             Fact::Lit(s) => self.lit(field, s),
+            Fact::Num(n) => self.seen(field, AbsVal::num(n)),
             Fact::Absent => self.absent(field),
             Fact::Unknown => self.unknown(field),
             Fact::Unobserved => self.forget(field),

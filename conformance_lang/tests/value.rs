@@ -2,10 +2,10 @@
 //! whole. One message runs through every test: `{ kind, name, max }`.
 
 use conformance_lang::{
-    absent, defined, each, each_from, eq_field, eval_schema, is, item, length, multiple_of, nested,
-    one_of, one_of_atoms, or_absent, pred_eq, range, refine, refine_on, refine_score, shape,
-    undecidable, unique, when, AbsVal, Atom, Field, FindingKind, Form, Invariant, Kind, Locator,
-    Range, Rule, Schema, Value, ValueCtx,
+    absent, defined, each, each_from, eq_field, eval_schema, ge_field, is, item, le_field,
+    length, lt_field, multiple_of, nested, one_of, one_of_atoms, or_absent, pred_eq, range,
+    refine, refine_on, refine_score, shape, undecidable, unique, when, AbsVal, Atom, Field,
+    FindingKind, Form, Invariant, Kind, Locator, Range, Rule, Schema, Value, ValueCtx,
 };
 
 fn field(name: &str, invariants: Vec<Invariant>) -> Field {
@@ -704,4 +704,59 @@ fn the_scored_slot_may_be_a_dotted_place_too() {
     let (fails, _) = score(&s, &photo("A1", "B2"));
     assert_eq!(fails.len(), 1, "{fails:?}");
     assert!(fails[0].contains("accounts.escrow.maker"), "{fails:?}");
+}
+
+#[test]
+fn a_camera_can_state_a_number() {
+    use conformance_lang::Fact;
+    let ctx = ValueCtx::default().put("m", Fact::Num(3.0));
+    assert_eq!(ctx.values.get("m"), Some(&AbsVal::num(3.0)));
+}
+
+// ---- ordered comparison: le / lt / ge / gt against another place
+//
+// Order is a fact about numbers. A Known side that is not a number surely has
+// no place in an order — that is a Fail, not a shrug — and "11" < "3" as text
+// is exactly the wrong verdict the kinds law exists to forbid.
+
+fn cmp_on(rule: Invariant, left: AbsVal, right: AbsVal) -> (usize, usize) {
+    let s = schema(vec![field("m", vec![rule]), field("n", vec![])]);
+    let ctx = ValueCtx::default().seen("m", left).seen("n", right);
+    let (fails, open) = score(&s, &ctx);
+    (fails.len(), open.len())
+}
+
+#[test]
+fn order_holds_on_numbers_and_each_bound_reads_as_written() {
+    let n = AbsVal::num;
+    assert_eq!(cmp_on(le_field("n"), n(2.0), n(3.0)), PASS);
+    assert_eq!(cmp_on(le_field("n"), n(3.0), n(3.0)), PASS, "le is inclusive");
+    assert_eq!(cmp_on(le_field("n"), n(4.0), n(3.0)), FAIL);
+    assert_eq!(cmp_on(lt_field("n"), n(3.0), n(3.0)), FAIL, "lt is strict");
+    assert_eq!(cmp_on(ge_field("n"), n(3.0), n(3.0)), PASS);
+    assert_eq!(cmp_on(ge_field("n"), n(2.0), n(3.0)), FAIL);
+    // the digits lie: as text "11" < "3"
+    assert_eq!(cmp_on(le_field("n"), n(3.0), n(11.0)), PASS);
+}
+
+#[test]
+fn order_is_about_numbers_and_nothing_else() {
+    let n = AbsVal::num;
+    assert_eq!(cmp_on(le_field("n"), AbsVal::known("3"), n(11.0)), FAIL, "\"3\" is not a number");
+    assert_eq!(cmp_on(le_field("n"), n(3.0), AbsVal::known("11")), FAIL);
+    assert_eq!(cmp_on(le_field("n"), AbsVal::Absent, n(3.0)), FAIL, "nothing has no place in an order");
+    assert_eq!(cmp_on(le_field("n"), AbsVal::Absent, AbsVal::Absent), FAIL);
+    assert_eq!(cmp_on(le_field("n"), AbsVal::bool(true), n(3.0)), FAIL);
+    // holes are still holes
+    assert_eq!(cmp_on(le_field("n"), AbsVal::Unknown, n(3.0)), CANNOT_TELL);
+    assert_eq!(cmp_on(le_field("n"), n(2.0), AbsVal::Unknown), CANNOT_TELL);
+    let s = schema(vec![field("m", vec![le_field("n")])]);
+    let (fails, open) = score(&s, &ValueCtx::default().seen("m", AbsVal::num(2.0)));
+    assert!(fails.is_empty() && open.len() == 1, "the other side unobserved");
+}
+
+#[test]
+fn eq_field_is_the_same_arm_and_still_compares_any_kind() {
+    assert_eq!(cmp_on(eq_field("n"), AbsVal::known("hi"), AbsVal::known("hi")), PASS);
+    assert_eq!(cmp_on(eq_field("n"), AbsVal::Absent, AbsVal::Absent), PASS, "eq keeps its own law");
 }

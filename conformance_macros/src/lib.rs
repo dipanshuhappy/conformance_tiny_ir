@@ -1499,7 +1499,16 @@ fn quote_inv(inv: &Invariant) -> proc_macro2::TokenStream {
             let rule = quote_inv(rule);
             quote! { ::conformance_lang::item(#at, #rule) }
         }
-        Invariant::EqField(other) => quote! { ::conformance_lang::eq_field(#other) },
+        Invariant::CmpField(op, other) => {
+            let op = match op {
+                conformance_lang::CmpOp::Eq => quote! { eq_field },
+                conformance_lang::CmpOp::Le => quote! { le_field },
+                conformance_lang::CmpOp::Lt => quote! { lt_field },
+                conformance_lang::CmpOp::Ge => quote! { ge_field },
+                conformance_lang::CmpOp::Gt => quote! { gt_field },
+            };
+            quote! { ::conformance_lang::#op(#other) }
+        }
         Invariant::Shape(form) => {
             let form = match form {
                 Form::Scalar => quote! { Scalar },

@@ -1,7 +1,7 @@
 //! Stdlib invariants — not new primitives.
 
 use crate::absval::{fail, pass, undecidable, AbsVal, Atom};
-use crate::ir::{Form, Invariant, Kind, Predicate, Range, Refine, Rewrite, Schema};
+use crate::ir::{CmpOp, Form, Invariant, Kind, Predicate, Range, Refine, Rewrite, Schema};
 
 pub fn one_of(values: &[&str]) -> Invariant {
     Invariant::OneOf(values.iter().map(|s| (*s).to_string()).collect())
@@ -168,7 +168,29 @@ pub fn each_from(from: usize, rule: impl Into<Invariant>) -> Invariant {
 /// when every real pair is equal; one unequal pair on a real path is a Fail;
 /// Absent equals Absent; a hole on either side is Undecidable.
 pub fn eq_field(other: &str) -> Invariant {
-    Invariant::EqField(other.into())
+    Invariant::CmpField(CmpOp::Eq, other.into())
+}
+
+/// This slot ≤ the photo's number at `other`. Order is about numbers: a Known
+/// side that is not a number — a string, a boolean, nothing at all — has no
+/// place in an order, and Fails.
+pub fn le_field(other: &str) -> Invariant {
+    Invariant::CmpField(CmpOp::Le, other.into())
+}
+
+/// This slot < the photo's number at `other`.
+pub fn lt_field(other: &str) -> Invariant {
+    Invariant::CmpField(CmpOp::Lt, other.into())
+}
+
+/// This slot ≥ the photo's number at `other`.
+pub fn ge_field(other: &str) -> Invariant {
+    Invariant::CmpField(CmpOp::Ge, other.into())
+}
+
+/// This slot > the photo's number at `other`.
+pub fn gt_field(other: &str) -> Invariant {
+    Invariant::CmpField(CmpOp::Gt, other.into())
 }
 
 /// A list, and `rule` on the item at place `at` (from 0).
