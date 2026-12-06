@@ -104,8 +104,43 @@ enum Trips<'e> {
     While(&'e Expr),
     /// `for`: no trip, or more. The walk cannot read which.
     Maybe,
-    /// `loop`: the body always runs. Only `break` or `return` leaves.
+    /// `loop`, `while true`: the body always runs. Only `break` or `return` leaves.
     Always,
+    /// A `for` over a literal range that is never empty: the body runs at
+    /// least once, and only after that may a trip leave.
+    AtLeastOnce,
+}
+
+/// A literal `true` / `false`, through parens. A test that is a literal runs
+/// as the literal says: `if true` has no else path.
+fn literal_bool(expr: &Expr) -> Option<bool> {
+    match peel(expr) {
+        Expr::Lit(ExprLit {
+            lit: Lit::Bool(b), ..
+        }) => Some(b.value),
+        _ => None,
+    }
+}
+
+/// Whether a `for` over this literal range enters its body: `0..3` always
+/// does, `3..3` never. A range the walk cannot read is `None` — both paths.
+fn literal_range_enters(expr: &Expr) -> Option<bool> {
+    let Expr::Range(range) = peel(expr) else {
+        return None;
+    };
+    let int = |side: &Option<Box<Expr>>| -> Option<i128> {
+        match peel(side.as_deref()?) {
+            Expr::Lit(ExprLit {
+                lit: Lit::Int(n), ..
+            }) => n.base10_parse().ok(),
+            _ => None,
+        }
+    };
+    let (a, b) = (int(&range.start)?, int(&range.end)?);
+    Some(match range.limits {
+        syn::RangeLimits::HalfOpen(_) => a < b,
+        syn::RangeLimits::Closed(_) => a <= b,
+    })
 }
 
 /// A path goes on to the next line until it returns or jumps.
@@ -1092,6 +1127,24 @@ impl Engine<'_> {
     }
 
     fn exec_if(&self, i: &syn::ExprIf, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
+        // A test that is a literal runs as the literal says: the other branch
+        // is not a path.
+        if let Some(runs) = literal_bool(&i.cond) {
+            let mut paths = if runs {
+                self.exec_block(&i.then_branch, ctx, label, as_return)
+            } else {
+                match &i.else_branch {
+                    Some((_, e)) => self.exec_expr(e, ctx, label, as_return),
+                    None => vec![Path::at(ctx, label, false)],
+                }
+            };
+            if as_return {
+                for p in &mut paths {
+                    p.done = true;
+                }
+            }
+            return paths;
+        }
         // The test itself may write (`if let Some(n) = m.name.take()`).
         let ctx = self.unread(&i.cond, ctx);
         let (thens, elses) = self.cond_paths(&i.cond, ctx, &label);
@@ -1117,20 +1170,39 @@ impl Engine<'_> {
     fn exec_expr(&self, expr: &Expr, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
         match expr {
             Expr::If(i) => self.exec_if(i, ctx, label, as_return),
-            Expr::While(w) => self.exec_loop(
-                Trips::While(&w.cond),
-                &w.body,
-                loop_name(&w.label),
-                (ctx, label),
-                as_return,
-            ),
-            Expr::ForLoop(f) => self.exec_loop(
-                Trips::Maybe,
-                &f.body,
-                loop_name(&f.label),
-                (self.unread(&f.expr, ctx), label),
-                as_return,
-            ),
+            Expr::While(w) => match literal_bool(&w.cond) {
+                // `while true` is a `loop`; `while false` is nothing at all.
+                Some(true) => self.exec_loop(
+                    Trips::Always,
+                    &w.body,
+                    loop_name(&w.label),
+                    (ctx, label),
+                    as_return,
+                ),
+                Some(false) => vec![Path::at(ctx, label, as_return)],
+                None => self.exec_loop(
+                    Trips::While(&w.cond),
+                    &w.body,
+                    loop_name(&w.label),
+                    (ctx, label),
+                    as_return,
+                ),
+            },
+            Expr::ForLoop(f) => match literal_range_enters(&f.expr) {
+                // an empty literal range never enters; a non-empty one always does
+                Some(false) => vec![Path::at(ctx, label, as_return)],
+                entered => self.exec_loop(
+                    if entered == Some(true) {
+                        Trips::AtLeastOnce
+                    } else {
+                        Trips::Maybe
+                    },
+                    &f.body,
+                    loop_name(&f.label),
+                    (self.unread(&f.expr, ctx), label),
+                    as_return,
+                ),
+            },
             Expr::Match(m) => self.exec_match(m, ctx, label, as_return),
             Expr::Loop(l) => {
                 self.exec_loop(Trips::Always, &l.body, loop_name(&l.label), (ctx, label), as_return)
@@ -1269,14 +1341,25 @@ impl Engine<'_> {
         ends_fn: bool,
     ) -> Vec<Path> {
         let inside = format!("{label}.loop");
+        // For `AtLeastOnce`, only the entry is forced through the body; what
+        // comes back to the top afterwards may leave, like `Maybe`.
+        let entered = std::cell::Cell::new(false);
         // One trip from a photo at the top: the paths that leave, and the
         // paths that come back round.
         let trip = |top: Path| -> Vec<Trip<Path>> {
+            let first = !entered.replace(true);
             let (stay, leave) = match trips {
                 Trips::While(cond) => {
                     self.cond_paths(cond, self.unread(cond, top.ctx.clone()), &top.label)
                 }
                 Trips::Maybe => (
+                    vec![(top.ctx.clone(), String::new())],
+                    vec![(top.ctx.clone(), String::new())],
+                ),
+                Trips::AtLeastOnce if first => {
+                    (vec![(top.ctx.clone(), String::new())], vec![])
+                }
+                Trips::AtLeastOnce => (
                     vec![(top.ctx.clone(), String::new())],
                     vec![(top.ctx.clone(), String::new())],
                 ),

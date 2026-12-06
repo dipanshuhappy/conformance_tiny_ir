@@ -1351,3 +1351,64 @@ fn a_struct_literal_replaces_what_was_known_unless_it_updates_the_subject() {
     // `..m` keeps it
     assert_eq!(built_src(r#"fn r2(mut m: Msg) -> Msg { m.name = Some("Ada".into()); m = Msg { kind: "hi".into(), ..m }; m }"#), []);
 }
+
+// ---- a test that is a literal runs as the literal says
+//
+// `if true` has no else path, `while false` has no body, a `for` over a
+// literal range that is never empty enters at least once — and over an empty
+// one, not at all. Before this, every one of those phantom paths could turn a
+// correct program into a build failure, or hide a write that always happens.
+
+#[test]
+fn if_true_has_no_else_path() {
+    // legal: the then branch always runs and fixes the name
+    let body = r#"m.kind = "hi".into(); m.name = None; if true { m.name = Some("Ada".into()); } m"#;
+    assert_eq!(built(body), [], "the else path, where the name stays None, cannot run");
+    // and what the branch writes is still seen
+    let body = format!("{HI_ADA} if true {{ m.name = None; }} m");
+    assert_eq!(built(&body), [fail("name")]);
+}
+
+#[test]
+fn if_false_has_no_then_path() {
+    let body = format!("{HI_ADA} if false {{ m.name = None; }} m");
+    assert_eq!(built(&body), [], "the then branch cannot run");
+    let body = r#"m.kind = "hi".into(); m.name = None; if false { log(); } else { m.name = Some("Ada".into()); } m"#;
+    assert_eq!(built(body), [], "the else branch always runs");
+}
+
+#[test]
+fn while_true_always_enters_and_while_false_never_does() {
+    // `while true { …; break }` is a `loop`: there is no path that skips the body
+    let body = r#"m.kind = "hi".into(); m.name = None; while true { m.name = Some("Ada".into()); break; } m"#;
+    assert_eq!(built(body), []);
+    // `while false` never runs its body
+    let body = format!(r#"{HI_ADA} while false {{ m.kind = "nope".into(); }} m"#);
+    assert_eq!(built(&body), []);
+}
+
+#[test]
+fn a_for_over_a_literal_range_knows_whether_it_enters() {
+    // 0..3 is never empty: the body runs, and the name is always fixed
+    let body = r#"m.kind = "hi".into(); m.name = None; for _ in 0..3 { m.name = Some("Ada".into()); } m"#;
+    assert_eq!(built(body), []);
+    // 0..=0 runs once too
+    let body = r#"m.kind = "hi".into(); m.name = None; for _ in 0..=0 { m.name = Some("Ada".into()); } m"#;
+    assert_eq!(built(body), []);
+    // 3..3 is empty: the body never runs
+    let body = format!(r#"{HI_ADA} for _ in 3..3 {{ m.kind = "nope".into(); }} m"#);
+    assert_eq!(built(&body), []);
+    // and a bad write inside a range that runs is still seen
+    let body = format!(r#"{HI_ADA} for _ in 0..3 {{ m.kind = "nope".into(); }} m"#);
+    assert_eq!(built(&body), [fail("kind")]);
+}
+
+/// Only a literal says. A condition or range the walk cannot read keeps both
+/// paths, exactly as before.
+#[test]
+fn a_test_the_walk_cannot_read_still_takes_both_paths() {
+    let body = r#"m.kind = "hi".into(); m.name = None; if go() { m.name = Some("Ada".into()); } m"#;
+    assert_eq!(built(body), [fail("name")], "the else path is real");
+    let body = r#"m.kind = "hi".into(); m.name = None; for _ in 0..n { m.name = Some("Ada".into()); } m"#;
+    assert!(built(body).contains(&fail("name")), "zero trips is real when the range is not known");
+}
