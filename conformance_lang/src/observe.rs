@@ -118,6 +118,54 @@ impl ValueCtx {
     }
 }
 
+/// A transition is **one photo**: named parts (`pre`, `post`, `data`, …)
+/// seated as the members of one `ValueCtx`. Every existing rule closes over
+/// it — `when` reads `pre.*` through the record, `eq_field` compares across
+/// parts — so a transition needs no clock of its own.
+///
+/// Each part keeps its way of seeing: a part photographed whole seats as
+/// `Whole` (a missing member is surely absent), an observation seats as
+/// `Record` (a missing member was not looked at). The joined photo itself is
+/// an observation — a name no part seated is unobserved, never Absent, so a
+/// ghost not yet written keeps its rule open.
+///
+/// The join is a **disjoint union**: a place has exactly one writer, and a
+/// clash is wiring — it errors, it is never resolved by precedence. Part
+/// names are one segment (no dots) and never ghosts (no `#`). Per-photo
+/// geometry (`wire`) and path exclusions do not join; they are facts about a
+/// part's own frame.
+pub fn joined<'a>(
+    parts: impl IntoIterator<Item = (&'a str, ValueCtx)>,
+) -> Result<ValueCtx, String> {
+    let mut out = ValueCtx::default();
+    for (name, part) in parts {
+        if name.is_empty() {
+            return Err("joined: a part needs a name".into());
+        }
+        if name.contains('.') {
+            return Err(format!(
+                "joined: part `{name}`: a part name is one segment, with no dots"
+            ));
+        }
+        if name.starts_with('#') {
+            return Err(format!(
+                "joined: part `{name}`: `#` names a ghost, written only through its namespace"
+            ));
+        }
+        let val = if part.whole {
+            AbsVal::Whole(part.values)
+        } else {
+            AbsVal::Record(part.values)
+        };
+        if out.values.insert(name.to_string(), val).is_some() {
+            return Err(format!(
+                "joined: two parts named `{name}`; a place has exactly one writer"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Fold one `Fact` per Schema field. `read` uses `field.locator` (or the
 /// Rust name) however the source is seated — layout JSON, live value, test.
 pub fn observe(schema: &Schema, mut read: impl FnMut(&Field) -> Fact) -> ValueCtx {

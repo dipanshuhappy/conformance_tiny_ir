@@ -134,6 +134,13 @@ Not in the kernel: `shape` as `#`, `#[len]` as UUID (wire), rustc `typeof` as *P
 
 ## Frontend
 
+**One alias names one rule.** `defs` is held as written, duplicates included:
+the same body twice is the same rule; two bodies under one alias are a
+`RuleClash` — inside one `defs` or across nesting alike, never a silent
+shadow. And a schema's true name is its content: `SchemaData::content_id()`
+is `sha256:` of the canonical serialization (aliases sorted), so a report
+can cite exactly the law it ran under.
+
 A **frontend** writes a Schema from data. `#[derive(Schema)]` is one; a
 generated YAML spec is another; a runtime schema library would be a third. A frontend
 is not a checker — it produces the one `Schema` that Eval already scores.
@@ -458,6 +465,33 @@ Observe = **fold of updates** `M = ValueCtx → ValueCtx` (last write wins):
 
 Last write wins: a later `.lit` / `.absent` / … on a field drops its `exclude`. That is the ending picture. Without `rewrite` there is no old/new — `when` / `required_if` see that one photo. `#[when(P, rewrite I)]` is what opens the pair: P on **pre**, I on the write, scored **at the `=`**.
 
+**A transition is one photo.** `joined([("pre", a), ("data", d), ("post", b)])`
+seats named parts as the members of one `ValueCtx`; there is no transition
+clock. All readers resolve alike — a comparison, a predicate, the scored slot
+and a nested walk reach `pre.state` through the part the same way — so the
+state machine (`when(pre.state == "Open", one_of(Cancelled))` on `post.state`),
+the frozen field (`eq_field("pre.owner")`) and the nested account check are
+the existing arms, scored by the same Eval. A part photographed whole seats
+`Whole`; an observation seats `Record`; the joined photo is itself an
+observation, so an unseated name — a ghost not yet written — stays open.
+Unfold's `when(P, rewrite I)` is the micro case of the same shape, at one
+`=`, with unprefixed pre.
+
+**A computed fact is a ghost.** What a step derives about a photo (a PDA
+address, the expected balance after a withdraw) is not a message field: it is
+written by `ctx.ghost(&ns, member, fact)` under a namespace derived from the
+writer — `GhostNs::derive(descriptor)`, keys `#<hash>/<member>` — and read by
+ordinary rules (`eq_field(&ns.key("amount"))`). The step computes on the
+trusted side and writes only what it could read; Eval only compares; a step
+that cannot read writes nothing and the rule stays open. Arithmetic
+(`post.amount = pre.amount − data.amount`) lives here, never in Eval.
+
+**Names are law at the seat.** A place has one writer and a path has one
+meaning: `joined` refuses a duplicate or dotted part name; `from_json`
+refuses a flat dotted key beside its prefix key, and refuses `#` anywhere —
+a message cannot spell a ghost. A clash is wiring, and wiring throws;
+nothing is resolved by precedence.
+
 Sequential wire construction is a composable Observe fragment. `empty` has
 extent zero; `emit(field, n)` has extent `n`; `a <> b` shifts `b` by `a`'s
 extent and adds the extents. Seating the finished fragment at an origin emits
@@ -578,9 +612,19 @@ A consumer's checker is this algebra with its own Observe backends and drivers �
    "or null", objects (open, strict, catchall), records, lists, tuples, unions (plain, tagged,
    exactly-one) and schemas that contain themselves are data; the rest is asked of Zod as
    a `Refine Value`; `report` says which. An oracle test holds every verdict to Zod's.
+10. **Transition** — a transition is one photo: `joined` seats pre / post / data;
+    all readers resolve alike (predicates and the scored slot included,
+    γ-tested through records); a computed relation is a ghost under a
+    writer-derived `#` namespace; name clashes are seat-time errors; `defs`
+    clash loudly; a schema has a content id.
 
-**Next (honest):** `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); `#[unique]`; a language-owned layout-file reader. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
+**Next (honest):** Path-splitting stays top-level: a `OneOf` inside a record
+decides a predicate only when every member agrees, else cannot-tell. A
+ghost's computation is the camera's word — the guard is the rule generated
+beside it and a planted-bug test, not Eval. A schema that states one rule
+from two seats (a flat leaf and a nested walk) reports one violation from
+each seat. `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); `#[unique]`; a language-owned layout-file reader. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting a consumer's `map()` so the walk can see it.
 
-**One line:** Schema = region; Refine = `a → Score`; lift writes the starting refine from `τ`; `when` picks a slice; Rewrite = one write; Observe = fold; Eval = filter.
+**One line:** Schema = region; Refine = `a → Score`; lift writes the starting refine from `τ`; `when` picks a slice; Rewrite = one write; a transition = one photo; Observe = fold (and computes, as ghosts); Eval = filter.

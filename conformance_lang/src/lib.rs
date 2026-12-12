@@ -7,6 +7,7 @@
 mod absval;
 mod check;
 mod frontend;
+mod ghost;
 mod ir;
 mod observe;
 #[cfg(feature = "serde")]
@@ -28,7 +29,8 @@ pub use ir::{
     CmpOp, Compose, Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, RefineFn,
     Rewrite, Rule, Schema, ValueCtx, WireMeta,
 };
-pub use observe::{observe, Fact, WireFragment};
+pub use ghost::GhostNs;
+pub use observe::{joined, observe, Fact, WireFragment};
 pub use stdlib::{
     absent, all, at, defined, each, each_from, eq_field, ge_field, gt_field, is, item, le_field,
     length, lt_field, matches, multiple_of, nested, one_of,

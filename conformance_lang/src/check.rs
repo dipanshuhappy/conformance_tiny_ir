@@ -227,6 +227,24 @@ pub fn eval_rewrites(
 }
 
 pub fn eval_invariant(ctx: &ValueCtx, field: &Field, prop: &Invariant) -> Result<(), EvalError> {
+    // All readers resolve alike — the scored slot too. A dotted name with no
+    // flat key reaches through records, and what it finds is seated flat for
+    // the rule (and the path split below) to read. Unobserved stays unseated:
+    // every rule says so honestly on its own.
+    let seated;
+    let ctx = if ctx.read(&field.name).is_none() && field.name.contains('.') {
+        match resolve_path(ctx, &field.name) {
+            Resolved::Val(v) => {
+                let mut through = ctx.clone();
+                through.values.insert(field.name.clone(), v);
+                seated = through;
+                &seated
+            }
+            Resolved::Unobserved => ctx,
+        }
+    } else {
+        ctx
+    };
     // Path split, for the field being scored. A `OneOf` photo is several paths,
     // and a rule is scored on one path at a time — `any` most of all: hi may
     // pass its first half and bye its second, and neither path is illegal.
@@ -807,42 +825,73 @@ fn excluded(ctx: &ValueCtx, field: &str, lit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A predicate's reading of one resolved place. All readers resolve alike:
+/// this is the same dotted resolution comparisons use, so a predicate reads
+/// `pre.state` through a joined record. A `OneOf` that top-level path
+/// splitting could not reach (inside a record) is decided only when every
+/// member agrees — a mixed set is never guessed.
+fn pred_scalar(
+    field: &str,
+    what: &str,
+    v: &AbsVal,
+    atom_fits: impl Fn(&crate::absval::Atom) -> bool,
+    member_fits: impl Fn(&str) -> bool,
+) -> Result<bool, EvalError> {
+    match v {
+        AbsVal::Absent => Ok(false),
+        AbsVal::Unknown | AbsVal::Array(_) | AbsVal::Record(_) | AbsVal::Whole(_) => Err(
+            EvalError::Undecidable(format!("Predicate {field}{what}: not a known scalar")),
+        ),
+        AbsVal::Known(s) => Ok(atom_fits(s)),
+        AbsVal::OneOf(set) => {
+            let fits = set.iter().filter(|s| member_fits(s)).count();
+            if fits == set.len() {
+                Ok(true)
+            } else if fits == 0 {
+                Ok(false)
+            } else {
+                Err(EvalError::Undecidable(format!(
+                    "Predicate {field}{what}: can be several values, and they disagree"
+                )))
+            }
+        }
+    }
+}
+
 fn eval_predicate(ctx: &ValueCtx, pred: &Predicate) -> Result<bool, EvalError> {
     match pred {
-        Predicate::Eq { field, lit } => match ctx.read(field) {
-            None if excluded(ctx, field, lit) => Ok(false),
-            None => Err(EvalError::Undecidable(format!(
+        Predicate::Eq { field, lit } => match resolve_path(ctx, field) {
+            Resolved::Unobserved if excluded(ctx, field, lit) => Ok(false),
+            Resolved::Unobserved => Err(EvalError::Undecidable(format!(
                 "Predicate {field}=={lit:?}: unobserved"
             ))),
-            Some(AbsVal::Absent) => Ok(false),
-            Some(AbsVal::Unknown | AbsVal::Array(_) | AbsVal::Record(_) | AbsVal::Whole(_)) => {
-                Err(EvalError::Undecidable(format!(
-                    "Predicate {field}=={lit:?}: not a known scalar"
-                )))
-            }
-            Some(AbsVal::Known(s)) => Ok(s.is_str(lit)),
-            Some(AbsVal::OneOf(set)) => Ok(set.iter().any(|s| s == lit)),
+            Resolved::Val(v) => pred_scalar(
+                field,
+                &format!("=={lit:?}"),
+                &v,
+                |s| s.is_str(lit),
+                |m| m == lit,
+            ),
         },
-        Predicate::In { field, lits } => match ctx.read(field) {
-            None if lits.iter().all(|l| excluded(ctx, field, l)) => Ok(false),
-            None => Err(EvalError::Undecidable(format!(
+        Predicate::In { field, lits } => match resolve_path(ctx, field) {
+            Resolved::Unobserved if lits.iter().all(|l| excluded(ctx, field, l)) => Ok(false),
+            Resolved::Unobserved => Err(EvalError::Undecidable(format!(
                 "Predicate {field} in {lits:?}: unobserved"
             ))),
-            Some(AbsVal::Absent) => Ok(false),
-            Some(AbsVal::Unknown | AbsVal::Array(_) | AbsVal::Record(_) | AbsVal::Whole(_)) => {
-                Err(EvalError::Undecidable(format!(
-                    "Predicate {field} in {lits:?}: not a known scalar"
-                )))
-            }
-            Some(AbsVal::Known(s)) => Ok(lits.iter().any(|l| s.is_str(l))),
-            Some(AbsVal::OneOf(set)) => Ok(set.iter().any(|s| lits.iter().any(|l| l == s))),
+            Resolved::Val(v) => pred_scalar(
+                field,
+                &format!(" in {lits:?}"),
+                &v,
+                |s| lits.iter().any(|l| s.is_str(l)),
+                |m| lits.iter().any(|l| l == m),
+            ),
         },
-        Predicate::Defined { field } => match ctx.read(field) {
-            None => Err(EvalError::Undecidable(format!(
+        Predicate::Defined { field } => match resolve_path(ctx, field) {
+            Resolved::Unobserved => Err(EvalError::Undecidable(format!(
                 "Predicate {field} defined: unobserved"
             ))),
-            Some(AbsVal::Absent) => Ok(false),
-            Some(_) => Ok(true),
+            Resolved::Val(AbsVal::Absent) => Ok(false),
+            Resolved::Val(_) => Ok(true),
         },
         // Three-valued, and blind to order: one `false` settles an `and`, one
         // `true` settles an `or`, on whichever side the unread part stands.
@@ -878,7 +927,15 @@ fn eval_walk(
     inner: &Schema,
     site: Option<&str>,
 ) -> CheckReport {
-    let Some(val) = ctx.read(field) else {
+    // The walked slot resolves like every other reader.
+    let resolved = match ctx.read(field) {
+        Some(v) => Some(v.clone()),
+        None => match resolve_path(ctx, field) {
+            Resolved::Val(v) => Some(v),
+            Resolved::Unobserved => None,
+        },
+    };
+    let Some(val) = resolved.as_ref() else {
         let mut r = CheckReport::default();
         push_eval(
             &mut r,

@@ -392,3 +392,60 @@ fn one_and_each_from_are_written_as_json() {
     assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::num(1.0)])), "pass");
     assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::known("b")])), "fail");
 }
+
+/// One alias, one body. The same body twice is the same rule (harmless); two
+/// bodies under one alias is the dropped-invariant hazard, and it is loud —
+/// whether the clash is inside one `defs` or across nesting.
+#[test]
+fn two_bodies_under_one_alias_is_a_loud_error() {
+    // Across nesting: inner `defs` re-declares `T` with a different body.
+    let clash = r#"{
+      "name": "Doc",
+      "defs": { "T": [ {"is":"number"} ] },
+      "fields": [ {"name":"x","locator":{"path":"x"},"invariants":[
+        {"nested": {"name":"Inner",
+          "defs": { "T": [ {"is":"string"} ] },
+          "fields": [ {"name":"y","locator":{"path":"y"},"invariants":[{"use":"T"}]} ]}} ]} ]
+    }"#;
+    let err = built(clash).unwrap_err();
+    assert!(err.contains("`T`") && err.contains("twice"), "{err}");
+
+    // The same body again is the same rule: no clash.
+    let same = r#"{
+      "name": "Doc",
+      "defs": { "T": [ {"is":"number"} ] },
+      "fields": [ {"name":"x","locator":{"path":"x"},"invariants":[
+        {"nested": {"name":"Inner",
+          "defs": { "T": [ {"is":"number"} ] },
+          "fields": [ {"name":"y","locator":{"path":"y"},"invariants":[{"use":"T"}]} ]}} ]} ]
+    }"#;
+    built(same).expect("same alias, same body: the same rule");
+
+    // Inside one object: JSON would silently keep one of the two bodies.
+    // Keeping either is a dropped invariant, so the parse itself is loud.
+    let dup = r#"{
+      "name": "Doc",
+      "defs": { "T": [ {"is":"number"} ], "T": [ {"is":"string"} ] },
+      "fields": [ {"name":"x","locator":{"path":"x"},"invariants":[{"use":"T"}]} ]
+    }"#;
+    assert!(built(dup).is_err(), "duplicate alias in one defs object");
+}
+
+/// A schema's true name is the hash of its content: stable across parses,
+/// changed by any rule change — so a report can cite the law it ran under.
+#[test]
+fn a_schema_has_a_content_id() {
+    let doc = r#"{
+      "name": "Doc",
+      "fields": [ {"name":"x","locator":{"path":"x"},"invariants":[{"is":"number"}]} ]
+    }"#;
+    let a: conformance_lang::SchemaData = serde_json::from_str(doc).unwrap();
+    let b: conformance_lang::SchemaData = serde_json::from_str(doc).unwrap();
+    assert_eq!(a.content_id(), b.content_id());
+    assert!(a.content_id().starts_with("sha256:"), "{}", a.content_id());
+    let changed: conformance_lang::SchemaData = serde_json::from_str(
+        &doc.replace("number", "string"),
+    )
+    .unwrap();
+    assert_ne!(a.content_id(), changed.content_id());
+}

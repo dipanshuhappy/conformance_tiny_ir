@@ -126,7 +126,7 @@ pub struct WireMeta {
 
 /// How to find the field on the value / wire.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Locator {
     Path(String),
@@ -291,7 +291,7 @@ impl fmt::Display for Range {
 
 /// `ctx → Bool`
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Predicate {
     Eq {

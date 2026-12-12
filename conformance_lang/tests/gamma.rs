@@ -295,3 +295,132 @@ fn a_list_and_a_record_are_not_in_the_box_of_a_scalar_label() {
     assert_eq!(answer(&shape(Form::Array), &ctx), Answer::Pass);
     assert_eq!(answer(&shape(Form::Scalar), &ctx), Answer::Fail);
 }
+
+/// The same two duties, read **through a record**: the condition sits at
+/// `pre.kind` inside a seated part, and the scored slot is a member too
+/// (`pre.name`). γ of a missing member depends on how the record was seen —
+/// an observed `Record` without it could hold anything; a `Whole` without it
+/// surely lacks it. Every box is opened against exact `Whole` photos.
+#[test]
+fn duties_hold_through_a_joined_record() {
+    let is_hi = || pred_eq("pre.kind", "hi");
+    let rules: Vec<(&str, Invariant)> = vec![
+        ("one_of(hi, bye)", one_of(&["hi", "bye"])),
+        ("defined", defined()),
+        ("absent", absent()),
+        ("when(pre.kind == hi, defined)", when(is_hi(), defined())),
+        ("when(pre.kind == hi, absent)", when(is_hi(), absent())),
+        ("when(not pre.kind == hi, absent)", when(pred_not(is_hi()), absent())),
+        (
+            "when(pre.kind in [hi, bye], one_of(x))",
+            when(pred_in("pre.kind", &["hi", "bye"]), one_of(&["x"])),
+        ),
+        (
+            "when(defined(pre.kind), defined)",
+            when(pred_defined("pre.kind"), defined()),
+        ),
+        ("eq_field(pre.kind)", eq_field("pre.kind")),
+    ];
+    // One member as a label, or no member at all.
+    let member = |label: &Label| -> Option<AbsVal> {
+        let mut ctx = label.write(ValueCtx::default(), "m");
+        ctx.values.remove("m")
+    };
+    // γ of one member, which reads how the record was seen.
+    let member_boxes = |label: &Label, whole: bool| -> Vec<Vec<Real>> {
+        match label {
+            Label::NoKey if whole => vec![vec![None]],
+            other => other.boxes(),
+        }
+    };
+    let scored = |rule: &Invariant, ctx: &ValueCtx| -> Answer {
+        let schema = Schema {
+            name: "Txn".into(),
+            width: None,
+            fields: vec![Field {
+                name: "pre.name".into(),
+                locator: Locator::Path("pre.name".into()),
+                invariants: vec![rule.clone()],
+                wire: None,
+            }],
+            rest: None,
+            rewrites: vec![],
+        };
+        let report = eval_schema(&schema, ctx, None);
+        if report.fails().next().is_some() {
+            Answer::Fail
+        } else if report.findings.iter().any(|f| f.kind == FindingKind::Undecidable) {
+            Answer::CannotTell
+        } else {
+            Answer::Pass
+        }
+    };
+    // Exact ground truth is always a whole record.
+    let exact_pre = |kind: Real, name: Real| -> ValueCtx {
+        let mut m = std::collections::BTreeMap::new();
+        if let Some(s) = kind {
+            m.insert("kind".to_string(), AbsVal::known(s));
+        }
+        if let Some(s) = name {
+            m.insert("name".to_string(), AbsVal::known(s));
+        }
+        ValueCtx::default().seen("pre", AbsVal::Whole(m))
+    };
+
+    let mut broken = Vec::new();
+    let mut checked = 0;
+    let mut decided = 0;
+    for whole in [false, true] {
+        for (name, rule) in &rules {
+            for kind in Label::every() {
+                for label in Label::every() {
+                    let mut m = std::collections::BTreeMap::new();
+                    if let Some(v) = member(&kind) {
+                        m.insert("kind".to_string(), v);
+                    }
+                    if let Some(v) = member(&label) {
+                        m.insert("name".to_string(), v);
+                    }
+                    let seat = if whole { AbsVal::Whole(m) } else { AbsVal::Record(m) };
+                    let photo = ValueCtx::default().seen("pre", seat);
+                    let said = scored(rule, &photo);
+                    checked += 1;
+                    if said == Answer::CannotTell {
+                        continue;
+                    }
+                    decided += 1;
+                    let mut paths = Vec::new();
+                    for kind_box in member_boxes(&kind, whole) {
+                        for name_box in member_boxes(&label, whole) {
+                            let mut real = Vec::new();
+                            for k in &kind_box {
+                                for n in &name_box {
+                                    real.push(scored(rule, &exact_pre(*k, *n)));
+                                }
+                            }
+                            paths.push(real);
+                        }
+                    }
+                    let kept = match said {
+                        Answer::Pass => paths.iter().flatten().all(|a| *a == Answer::Pass),
+                        Answer::Fail => paths.iter().any(|real| real.iter().all(|a| *a == Answer::Fail)),
+                        Answer::CannotTell => unreachable!(),
+                    };
+                    if !kept {
+                        broken.push(format!(
+                            "{name} (whole: {whole})\n      pre.kind: {kind:?}, pre.name: {label:?} → said {said:?}, but the box holds {paths:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "{} of {checked} photos break a duty through a record:\n  {}",
+        broken.len(),
+        broken.join("\n  ")
+    );
+    assert!(decided * 3 > checked, "only {decided} of {checked} were decided");
+    println!("through a record: {checked} checked, {decided} decided, none breaks a duty");
+}

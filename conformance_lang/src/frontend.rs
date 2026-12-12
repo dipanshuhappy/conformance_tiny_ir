@@ -46,9 +46,65 @@ impl Refines {
     }
 }
 
+/// Named rule bodies, as written. A JSON object on the wire — but held as a
+/// list, so a duplicate alias is *seen*, not swallowed: one alias, one body.
+/// The same body twice is the same rule; two bodies under one alias is the
+/// dropped-invariant hazard, and it is loud ([`BuildError::RuleClash`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Defs(pub Vec<(String, Vec<InvData>)>);
+
+impl<S: Into<String>> FromIterator<(S, Vec<InvData>)> for Defs {
+    fn from_iter<I: IntoIterator<Item = (S, Vec<InvData>)>>(iter: I) -> Self {
+        Defs(iter.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Defs {
+    /// Canonical: aliases in sorted order, whatever order they were written —
+    /// so `content_id` does not read authoring order where order is not law.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut sorted: Vec<&(String, Vec<InvData>)> = self.0.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut map = serializer.serialize_map(Some(sorted.len()))?;
+        for (alias, body) in sorted {
+            map.serialize_entry(alias, body)?;
+        }
+        map.end()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Defs {
+    /// Keeps every entry, duplicates included — the build decides whether a
+    /// duplicate is the same rule or a clash. Swallowing one silently here
+    /// would be a dropped invariant.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Defs;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of rule name to rules")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Defs, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = access.next_entry()? {
+                    out.push(entry);
+                }
+                Ok(Defs(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
 /// A `Schema` written as data.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SchemaData {
     pub name: String,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -62,12 +118,26 @@ pub struct SchemaData {
     /// Rules with a name, for `use` — in this schema and in the ones nested
     /// in it. A rule may use itself: that is what the name is for.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub defs: BTreeMap<String, Vec<InvData>>,
+    pub defs: Defs,
+}
+
+#[cfg(feature = "serde")]
+impl SchemaData {
+    /// The schema's true name: `sha256:<hex>` of its canonical serialization.
+    /// Same content, same id — across parses, authors, and alias order — so a
+    /// report can cite exactly the law it ran under.
+    pub fn content_id(&self) -> String {
+        use sha2::Digest;
+        let bytes = serde_json::to_vec(self).expect("SchemaData is data; it serializes");
+        let digest = sha2::Sha256::digest(&bytes);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    }
 }
 
 /// A `Field` written as data. `Locator` and `WireMeta` already are data.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldData {
     pub name: String,
     pub locator: Locator,
@@ -78,7 +148,7 @@ pub struct FieldData {
 
 /// A `Rewrite` written as data. `Predicate` already is data.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RewriteData {
     pub field: String,
     pub pred: Predicate,
@@ -88,7 +158,7 @@ pub struct RewriteData {
 /// `Invariant` as data. `Refine(RefineFn)` is the only arm that does not cross.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InvData {
     OneOf(Vec<String>),
     Defined,
@@ -171,6 +241,8 @@ pub enum BuildError {
         field: String,
         step: f64,
     },
+    #[error("`{schema}`: rule `{name}` is defined twice with different bodies; one alias names one rule")]
+    RuleClash { schema: String, name: String },
 }
 
 impl BuildError {
@@ -189,11 +261,14 @@ struct Site<'a> {
     field: &'a str,
 }
 
-/// What a name in the data may stand for while it is lowered.
+/// What a name in the data may stand for while it is lowered. `bodies` keeps
+/// each alias's body as written, so a re-declaration can be told apart: the
+/// same body is the same rule, a different one is a clash.
 #[derive(Clone)]
 struct Names<'a> {
     refines: &'a Refines,
     rules: BTreeMap<String, Rule>,
+    bodies: BTreeMap<String, Vec<InvData>>,
 }
 
 impl SchemaData {
@@ -202,19 +277,37 @@ impl SchemaData {
         self.build_in(&Names {
             refines,
             rules: BTreeMap::new(),
+            bodies: BTreeMap::new(),
         })
     }
 
     fn build_in(self, outer: &Names<'_>) -> Result<Schema, BuildError> {
         let name = self.name;
         // Every name exists before any body is lowered, so a body can use its
-        // own name, or one defined after it.
+        // own name, or one defined after it. One alias names one rule: a
+        // re-declaration with the same body *is* that rule (reused, not
+        // rebound); a different body is a loud clash, inside one `defs` or
+        // across nesting alike.
         let mut names = outer.clone();
-        for rule in self.defs.keys() {
-            names.rules.insert(rule.clone(), Rule::named(rule.clone()));
+        let mut fresh = Vec::new();
+        for (alias, body) in self.defs.0 {
+            match names.bodies.get(&alias) {
+                Some(known) if *known == body => {}
+                Some(_) => {
+                    return Err(BuildError::RuleClash {
+                        schema: name,
+                        name: alias,
+                    })
+                }
+                None => {
+                    names.bodies.insert(alias.clone(), body.clone());
+                    names.rules.insert(alias.clone(), Rule::named(alias.clone()));
+                    fresh.push((alias, body));
+                }
+            }
         }
         let refines = &names;
-        for (rule, body) in self.defs {
+        for (rule, body) in fresh {
             let site = Site {
                 schema: &name,
                 field: &rule,

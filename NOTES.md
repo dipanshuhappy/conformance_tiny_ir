@@ -139,11 +139,30 @@ hook : (&Photo, &Write) → [(GhostField, Fact)]
 **Name to search for (from memory):** Kleene algebra with tests (Kozen) — the
 algebra of `then` / `or` / `star` plus tests.
 
+**Update (ghosts shipped, hook API still parked):** ghost fields are now
+real — `GhostNs::derive(descriptor)` names a writer-derived `#` namespace,
+`ctx.ghost(&ns, member, fact)` is the only door, and the message seat refuses
+`#`, so a hook's output can never sharpen a real field: exactly the "safety
+by type" above, landed as naming law. First real writers: the PDA step, the
+COption-tag fact, and the withdraw expectation (`transition_drain.rs`). The
+transition photo is `joined` (DESIGN §Observe). The **fold camera is now
+built** — `experimental/conformance_solana/solana_litesvm`: the camera walks
+a LiteSVM transaction sequence, re-seats a window part (`prev` = the last
+good post) per step, and folds history into a summary ghost
+(`…/resurrected_after_close`, the first real order/history rule — a closed
+account must stay closed). The schema stayed nominal, exactly as decided; a
+hook API for consumer-supplied steps is still unbuilt (the fold is the
+camera's own code, which has so far been enough). Leftovers live in the
+plugin's TODO: `prev2`, account metas as a part, close+revive inside one
+transaction.
+
 ### Open questions for when we return
 
 - What counts as a step: only a write to a schema field, or also a call
   (`validate()`) and a read? Calls need Unfold to emit them.
 - Where does a ghost field sit in the Schema, and does it show in findings?
+  (Half-answered: it is a `path_field` on the ghost key, generated beside the
+  writer; findings name the `#` key.)
 - Path growth: each value of a ghost field is one more path. What is the cap?
 - Rust only, or can a JS host supply a hook too?
 - Does the runtime event log reuse the same `Step`?
@@ -153,6 +172,33 @@ algebra of `then` / `or` / `star` plus tests.
 - Is the ending photo plus `rewrite` already enough for that rule?
 - Does a ghost field multiply the number of paths? (Each extra value of the
   token is one more path to score.)
+
+## Do names need binders (λ / De Bruijn)? — parked, with a trigger
+
+Discussed at length when the transition photo was designed. The division:
+
+- **Content is named by hash** (Unison / KERI's autonomic-namespace idea):
+  definitions — rule bodies, step descriptors, whole schemas — have content,
+  so their true name is `sha256` of it. Shipped: `GhostNs` (writer-derived
+  ghost namespaces), `defs` clash law, `SchemaData::content_id()`.
+- **Position cannot be hashed**: `pre.amount` names a coordinate whose
+  content is the unknown being asked about; two identical steps in a trace
+  would share a hash. Coordinates stay nominal, guarded by seat laws (one
+  writer, one meaning, loud clashes).
+- **Binders (λ, De Bruijn, locally-nameless)** cure capture — scope that
+  *nests*. A single transition has three fixed prefixes, bound once; no
+  nesting, no disease. Deferred.
+
+**Trigger to reopen:** rule authors doing position arithmetic themselves —
+spliceable rule libraries whose rules reference across each other's scopes,
+or fold-*expressions* with variables wanted in YAML (that is λ in disguise;
+build real binders then, Lean-style: indices for scope, names as display).
+Traces alone do not trigger it: the fold camera (above) keeps position
+arithmetic in Observe. `joined`'s labeled parts are already the binding
+structure written nominally, so binders would land as reinterpretation, not
+rewrite.
+
+---
 
 ## Can Tiny handle loops the way abstract interpretation does?
 

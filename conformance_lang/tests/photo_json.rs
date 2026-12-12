@@ -104,3 +104,30 @@ fn a_photo_in_the_wrong_shape_is_an_error_never_all_unobserved() {
         assert!(ValueCtx::from_json(bad).is_err(), "{why}: {bad}");
     }
 }
+
+/// One path, one place: a flat dotted key beside its prefix key is two seats
+/// for one name — a seating error, loud, never resolved by precedence. And
+/// `#` opens a ghost name, which only a writer's namespace may spell: a
+/// message that claims one is mis-wired.
+#[test]
+fn two_seats_for_one_path_and_spoofed_ghosts_are_seating_errors() {
+    for (bad, why) in [
+        (
+            r#"{ "values": { "pre.amount": "1", "pre": { "amount": "2" } } }"#,
+            "flat key beside its prefix record",
+        ),
+        (
+            r#"{ "values": { "a.b": "1", "a.b.c": "2" } }"#,
+            "a dotted key under another dotted key",
+        ),
+        (r##"{ "values": { "#9f3e/amount": "950" } }"##, "a ghost key"),
+        (r##"{ "value": { "#x": "1" } }"##, "a ghost key in a whole value"),
+        (r##"{ "values": {}, "unknown": ["#x"] }"##, "a ghost unknown path"),
+    ] {
+        let err = ValueCtx::from_json(bad).expect_err(why);
+        assert!(!err.is_empty(), "{why}");
+    }
+    // Dots inside one flat key alone are still fine (a camera may seat flat).
+    let ok = ValueCtx::from_json(r#"{ "values": { "terms.fee_bps": "30" } }"#).unwrap();
+    assert!(ok.values.contains_key("terms.fee_bps"));
+}

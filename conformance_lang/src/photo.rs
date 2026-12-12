@@ -133,6 +133,26 @@ impl ValueCtx {
             ));
         }
 
+        // Seat laws. A ghost name (`#…`) is derived from its writer; a
+        // message that spells one is mis-wired, and wiring errors are loud.
+        // And one path is one place: a flat dotted key beside its prefix key
+        // would be two seats, resolved only by precedence — refused instead.
+        for key in values.keys() {
+            if key.starts_with('#') {
+                return Err(format!(
+                    "`{key}`: `#` names a ghost, which a message cannot write"
+                ));
+            }
+            for (i, _) in key.match_indices('.') {
+                if values.contains_key(&key[..i]) {
+                    return Err(format!(
+                        "`{key}` and `{}` are two seats for one path; a path denotes one place",
+                        &key[..i]
+                    ));
+                }
+            }
+        }
+
         let mut ctx = ValueCtx {
             whole: seen == Seen::Whole,
             ..ValueCtx::default()
@@ -144,6 +164,11 @@ impl ValueCtx {
             let Value::String(path) = path else {
                 return Err("photo `unknown` entries must be strings".into());
             };
+            if path.starts_with('#') {
+                return Err(format!(
+                    "`{path}`: `#` names a ghost, which a message cannot write"
+                ));
+            }
             set_unknown(&mut ctx.values, &path)?;
         }
         Ok(ctx)
