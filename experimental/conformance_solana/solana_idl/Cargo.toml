@@ -1,0 +1,19 @@
+[package]
+name = "solana_idl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Anchor IDL (0.30+ and legacy), Shank and Codama -> conformance_lang Schema + solana_observe Codecs and Layouts"
+
+[dependencies]
+conformance_lang = { path = "../../../conformance_lang" }
+solana_observe = { path = "../solana_observe" }
+serde_json = "1"
+hex = "0.4"
+sha2 = "0.10"
+bs58 = "0.5"
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+sha2 = "0.10"

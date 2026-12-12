@@ -1,0 +1,74 @@
+{
+  "address": "Escrow1111111111111111111111111111111111111",
+  "metadata": { "name": "escrow", "version": "0.1.0", "spec": "0.1.0" },
+  "instructions": [
+    {
+      "name": "take",
+      "discriminator": [149, 226, 52, 104, 6, 142, 230, 39],
+      "accounts": [
+        {
+          "name": "escrow",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              { "kind": "const", "value": [101, 115, 99, 114, 111, 119] },
+              { "kind": "account", "path": "maker" }
+            ]
+          }
+        },
+        { "name": "maker", "relations": ["escrow"] },
+        { "name": "taker", "writable": true, "signer": true }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    }
+  ],
+  "accounts": [
+    { "name": "Escrow", "discriminator": [31, 213, 123, 187, 186, 22, 218, 155] }
+  ],
+  "events": [
+    { "name": "Taken", "discriminator": [201, 248, 248, 128, 170, 80, 234, 249] }
+  ],
+  "types": [
+    {
+      "name": "Escrow",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "maker", "type": "pubkey" },
+          { "name": "mint_a", "type": "pubkey" },
+          { "name": "amount", "type": "u64" },
+          { "name": "status", "type": { "defined": { "name": "Status" } } },
+          { "name": "terms", "type": { "defined": { "name": "Terms" } } },
+          { "name": "memo", "type": { "option": "string" } }
+        ]
+      }
+    },
+    {
+      "name": "Status",
+      "type": {
+        "kind": "enum",
+        "variants": [{ "name": "Open" }, { "name": "Filled" }, { "name": "Cancelled" }]
+      }
+    },
+    {
+      "name": "Taken",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "escrow", "type": "pubkey" },
+          { "name": "amount", "type": "u64" }
+        ]
+      }
+    },
+    {
+      "name": "Terms",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "fee_bps", "type": "u16" },
+          { "name": "expiry", "type": "i64" }
+        ]
+      }
+    }
+  ]
+}

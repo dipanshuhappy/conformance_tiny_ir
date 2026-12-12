@@ -1,4 +1,6 @@
-/target
+# Rust build output, at any depth (was /target, which only matched the repo root
+# and would not have caught experimental/*/target)
+target/
 Cargo.lock
 .DS_Store
 *.node

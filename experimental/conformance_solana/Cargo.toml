@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["solana_observe", "solana_idl", "solana_mollusk", "serum_demo", "serum_aggregate", "ghost_fuzz"]
+exclude = ["solana_litesvm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false

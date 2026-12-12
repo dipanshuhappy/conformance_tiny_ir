@@ -1,0 +1,118 @@
+{
+  "kind": "rootNode",
+  "standard": "codama",
+  "version": "1.0.0",
+  "program": {
+    "kind": "programNode",
+    "name": "escrow",
+    "publicKey": "Escrow1111111111111111111111111111111111111",
+    "version": "0.1.0",
+    "origin": "anchor",
+    "accounts": [
+      {
+        "kind": "accountNode",
+        "name": "escrow",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "discriminator",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": { "kind": "bytesTypeNode" }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "data": "1fd57bbbba16da9b",
+                "encoding": "base16"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "maker",
+              "type": { "kind": "publicKeyTypeNode" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "mintA",
+              "type": { "kind": "publicKeyTypeNode" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "status",
+              "type": { "kind": "definedTypeLinkNode", "name": "status" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "terms",
+              "type": { "kind": "definedTypeLinkNode", "name": "terms" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "memo",
+              "type": {
+                "kind": "optionTypeNode",
+                "fixed": false,
+                "item": {
+                  "kind": "sizePrefixTypeNode",
+                  "type": { "kind": "stringTypeNode", "encoding": "utf8" },
+                  "prefix": { "kind": "numberTypeNode", "format": "u32", "endian": "le" }
+                },
+                "prefix": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "discriminator", "offset": 0 }
+        ]
+      }
+    ],
+    "instructions": [],
+    "definedTypes": [
+      {
+        "kind": "definedTypeNode",
+        "name": "status",
+        "type": {
+          "kind": "enumTypeNode",
+          "variants": [
+            { "kind": "enumEmptyVariantTypeNode", "name": "open" },
+            { "kind": "enumEmptyVariantTypeNode", "name": "filled" },
+            { "kind": "enumEmptyVariantTypeNode", "name": "cancelled" }
+          ],
+          "size": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+        }
+      },
+      {
+        "kind": "definedTypeNode",
+        "name": "terms",
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "feeBps",
+              "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "expiry",
+              "type": { "kind": "numberTypeNode", "format": "i64", "endian": "le" }
+            }
+          ]
+        }
+      }
+    ],
+    "pdas": [],
+    "errors": []
+  },
+  "additionalPrograms": []
+}

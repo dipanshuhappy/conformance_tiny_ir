@@ -1,0 +1,12 @@
+[package]
+name = "solana_observe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Observe backend: Solana accounts and instructions -> conformance_lang Facts"
+
+[dependencies]
+conformance_lang = { path = "../../../conformance_lang" }
+bs58 = "0.5"
+hex = "0.4"

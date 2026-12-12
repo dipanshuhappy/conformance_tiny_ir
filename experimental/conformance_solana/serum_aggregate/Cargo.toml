@@ -1,0 +1,10 @@
+[package]
+name = "serum_aggregate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+conformance_lang = { path = "../../../conformance_lang" }
+solana_observe = { path = "../solana_observe" }

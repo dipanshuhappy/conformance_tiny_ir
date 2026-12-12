@@ -1,0 +1,48 @@
+[package]
+name = "solana_litesvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Observe backend: a LiteSVM transaction sequence -> one joined photo per step + folded history ghosts"
+
+# Its own workspace root, with its own Cargo.lock: every litesvm release
+# (0.18.x) is built on agave 4.3 (`solana-program-runtime ~4.3`), while
+# mollusk-svm (`solana_mollusk`, root workspace) needs agave 4.4; one lock
+# cannot hold both. The root workspace excludes this directory. Re-merge
+# when litesvm targets agave 4.4 (TODO.md).
+[workspace]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+solana_observe = { path = "../solana_observe" }
+# Keyed `tiny_ir` (it is `conformance_lang`) so it sorts after `solana_observe`:
+# cargo reads path deps in key order and remembers each workspace root it
+# finds; read first, `conformance_lang` makes cargo remember the repo root,
+# and then `solana_observe` inherits its `workspace.package` from there
+# (no `publish`) instead of from `conformance_solana/`.
+tiny_ir = { package = "conformance_lang", path = "../../../conformance_lang" }
+litesvm = "0.18.3"
+solana-address = "2.7"
+solana-transaction = "4.1.5"
+
+[dev-dependencies]
+litesvm-token = "0.18.3"
+solana-instruction = "3"
+solana-keypair = "3.1.2"
+solana-signer = "3.0.1"
+solana-system-interface = { version = "3.2", features = ["bincode"] }
+# serum_loader_experiment.rs: seat a program account by hand, name the
+# deprecated loader, and match the refusal / program error it returns.
+solana-account = "4.3"
+solana-sdk-ids = "3.1"
+solana-transaction-error = "3.4"
+# The market schema and vault-signer step live in the root workspace;
+# a path dev-dependency reads them from there (no copy).
+serum_demo = { path = "../serum_demo" }

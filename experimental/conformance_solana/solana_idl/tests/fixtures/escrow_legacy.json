@@ -1,0 +1,69 @@
+{
+  "version": "0.1.0",
+  "name": "escrow",
+  "instructions": [
+    {
+      "name": "take",
+      "accounts": [
+        {
+          "name": "escrow",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              { "kind": "const", "type": "string", "value": "escrow" },
+              { "kind": "account", "type": "publicKey", "path": "maker" }
+            ]
+          }
+        },
+        { "name": "maker", "isMut": false, "isSigner": false },
+        { "name": "taker", "isMut": true, "isSigner": true }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "Escrow",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "maker", "type": "publicKey" },
+          { "name": "mintA", "type": "publicKey" },
+          { "name": "amount", "type": "u64" },
+          { "name": "status", "type": { "defined": "Status" } },
+          { "name": "terms", "type": { "defined": "Terms" } },
+          { "name": "memo", "type": { "option": "string" } }
+        ]
+      }
+    }
+  ],
+  "types": [
+    {
+      "name": "Terms",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "feeBps", "type": "u16" },
+          { "name": "expiry", "type": "i64" }
+        ]
+      }
+    },
+    {
+      "name": "Status",
+      "type": {
+        "kind": "enum",
+        "variants": [{ "name": "Open" }, { "name": "Filled" }, { "name": "Cancelled" }]
+      }
+    }
+  ],
+  "events": [
+    {
+      "name": "Taken",
+      "fields": [
+        { "name": "escrow", "type": "publicKey", "index": false },
+        { "name": "amount", "type": "u64", "index": false }
+      ]
+    }
+  ]
+}
