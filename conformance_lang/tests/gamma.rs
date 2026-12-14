@@ -337,9 +337,20 @@ fn order_axioms_hold_for_slots_and_objects() {
     assert!(!c_empty.leq(&Object::open()));
 }
 
+fn full_kinds() -> Vec<Slot> {
+    vec![
+        Slot::Absent,
+        Slot::known("hi"),
+        Slot::known("bye"),
+        Slot::num(5.0),
+        Slot::list(vec![Slot::known("hi")]),
+        Slot::whole(BTreeMap::from([("k".into(), Slot::known("hi"))])),
+    ]
+}
+
 #[test]
 fn full_values_of_scalars_and_lists_always_decide() {
-    let kinds = [Slot::Absent, Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let kinds = full_kinds();
     let mut names = scalar_vocab();
     names.extend(list_vocab());
 
@@ -360,7 +371,7 @@ fn full_values_of_scalars_and_lists_always_decide() {
 
 #[test]
 fn eval_is_monotone_across_scalars_lists_and_excepts() {
-    let kinds = [Slot::Absent, Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let kinds = full_kinds();
     let mut names = scalar_vocab();
     names.extend(list_vocab());
 
@@ -426,7 +437,7 @@ fn eval_is_monotone_across_scalars_lists_and_excepts() {
 
 #[test]
 fn eval_is_monotone_through_objects() {
-    let kinds = [Slot::Absent, Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let kinds = full_kinds();
     let names = [
         Slot::Absent,
         Slot::known("hi"),

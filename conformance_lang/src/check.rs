@@ -761,16 +761,13 @@ fn pred_scalar(
     except_fits: impl Fn(&std::collections::BTreeSet<String>) -> Option<bool>,
 ) -> Result<bool, EvalError> {
     match slot {
-        Slot::Absent => Ok(false),
+        Slot::Absent | Slot::Present(Partial::List(_) | Partial::Object(_)) => Ok(false),
         Slot::Unseen(ex) | Slot::Present(Partial::Unseen(ex)) => match except_fits(ex) {
             Some(b) => Ok(b),
             None => Err(EvalError::Undecidable(format!(
                 "Predicate {field}{what}: unseen"
             ))),
         },
-        Slot::Present(Partial::List(_) | Partial::Object(_)) => Err(EvalError::Undecidable(
-            format!("Predicate {field}{what}: not a known scalar"),
-        )),
         Slot::Present(Partial::Scalar(s)) => Ok(atom_fits(s)),
     }
 }
