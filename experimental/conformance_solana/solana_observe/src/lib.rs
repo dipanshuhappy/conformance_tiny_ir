@@ -306,14 +306,10 @@ pub fn observe_envelope(schema: &Schema, codecs: &Codecs, env: &AccountEnvelope)
 
 /// Last write wins: `from`'s values and geometry overwrite `into`'s.
 pub(crate) fn merge(mut into: ValueCtx, from: ValueCtx) -> ValueCtx {
-    for (field, val) in from.values {
-        into.excluded.remove(&field);
-        into.values.insert(field, val);
+    for (field, slot) in from.root.fields {
+        into = into.seen(&field, slot);
     }
     into.wire.extend(from.wire);
-    for (field, lits) in from.excluded {
-        into.excluded.entry(field).or_default().extend(lits);
-    }
     into
 }
 
@@ -501,8 +497,8 @@ mod tests {
         bytes[8..16].copy_from_slice(&500u64.to_le_bytes());
         bytes[16..18].copy_from_slice(&9u16.to_le_bytes());
         let ctx = observe_account(&schema, &codecs, &bytes);
-        assert_eq!(ctx.values["b"], conformance_lang::AbsVal::known("500"));
-        assert_eq!(ctx.values["c"], conformance_lang::AbsVal::known("9"));
+        assert_eq!(ctx.read("b"), &conformance_lang::Slot::known("500"));
+        assert_eq!(ctx.read("c"), &conformance_lang::Slot::known("9"));
         let report = conformance_lang::eval_schema(&schema, &ctx, None);
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
@@ -518,7 +514,7 @@ mod tests {
         };
         let codecs: Codecs = [("n", Codec::U64Le)].into_iter().collect();
         let ctx = observe_account(&schema, &codecs, &5u64.to_le_bytes());
-        assert_eq!(ctx.values["n"], conformance_lang::AbsVal::known("5"));
+        assert_eq!(ctx.read("n"), &conformance_lang::Slot::known("5"));
         let w = &ctx.wire["n"];
         assert_eq!((w.pos, w.len), (Some(1), Some(8)));
     }

@@ -1,7 +1,7 @@
 //! Dogfood: SPL Token `Account` (165 bytes, no discriminator), `spl::spl_token_account_schema`.
 
 use conformance_lang::{
-    eval_rewrite, eval_rewrites, eval_schema, AbsVal, FindingKind, ValueCtx,
+    eval_rewrite, eval_rewrites, eval_schema, FindingKind, Slot, ValueCtx,
 };
 use solana_observe::spl::{spl_token_account_schema, ACCOUNT_LEN as LEN, TOKEN_PROGRAM_ID};
 use solana_observe::{byte_range, observe_account, observe_envelope, AccountEnvelope, Codec};
@@ -48,17 +48,17 @@ fn initialized_account_passes() {
         &codecs,
         &envelope(token_program(), account_bytes(100, 1)),
     );
-    assert_eq!(ctx.values["owner_program"], AbsVal::known(TOKEN_PROGRAM_ID));
-    assert_eq!(ctx.values["lamports"], AbsVal::known("2039280"));
-    assert_eq!(ctx.values["executable"], AbsVal::known("false"));
-    assert_eq!(ctx.values["data_len"], AbsVal::known("165"));
-    assert!(!ctx.values.contains_key("rent_epoch"), "unreported = unobserved");
-    assert_eq!(ctx.values["amount"], AbsVal::known("100"));
-    assert_eq!(ctx.values["delegate"], AbsVal::Absent);
-    assert_eq!(ctx.values["state"], AbsVal::known("1"));
+    assert_eq!(ctx.read("owner_program"), &Slot::known(TOKEN_PROGRAM_ID));
+    assert_eq!(ctx.read("lamports"), &Slot::known("2039280"));
+    assert_eq!(ctx.read("executable"), &Slot::known("false"));
+    assert_eq!(ctx.read("data_len"), &Slot::known("165"));
+    assert!(!ctx.root.fields.contains_key("rent_epoch"), "unreported = unobserved");
+    assert_eq!(ctx.read("amount"), &Slot::known("100"));
+    assert_eq!(ctx.read("delegate"), &Slot::Absent);
+    assert_eq!(ctx.read("state"), &Slot::known("1"));
     assert_eq!(
-        ctx.values["mint"],
-        AbsVal::known(bs58::encode([0x01u8; 32]).into_string())
+        ctx.read("mint"),
+        &Slot::known(bs58::encode([0x01u8; 32]).into_string())
     );
     let report = eval_schema(&schema, &ctx, Some("fingers"));
     assert!(report.ok(), "{}", report.fail_summary());
@@ -84,9 +84,9 @@ fn uninitialized_state_fails_on_state() {
 fn short_buffer_slots_are_absent() {
     let (schema, codecs) = spl_token_account_schema();
     let ctx = observe_account(&schema, &codecs, &account_bytes(100, 1)[..100]);
-    assert_eq!(ctx.values["amount"], AbsVal::known("100"));
+    assert_eq!(ctx.read("amount"), &Slot::known("100"));
     for name in ["delegate", "state", "is_native", "delegated_amount", "close_authority"] {
-        assert_eq!(ctx.values[name], AbsVal::Absent, "{name}");
+        assert_eq!(ctx.read(name), &Slot::Absent, "{name}");
         assert!(!ctx.wire.contains_key(name), "{name}");
     }
     let report = eval_schema(&schema, &ctx, None);
@@ -188,7 +188,7 @@ fn rent_epoch_observed_when_reported() {
     let mut env = envelope(token_program(), account_bytes(100, 1));
     env.rent_epoch = Some(361);
     let ctx = observe_envelope(&schema, &codecs, &env);
-    assert_eq!(ctx.values["rent_epoch"], AbsVal::known("361"));
+    assert_eq!(ctx.read("rent_epoch"), &Slot::known("361"));
 }
 
 /// A `COption` tag outside {0, 1} is Known-illegal — not a decode shrug.

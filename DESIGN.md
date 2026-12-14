@@ -23,7 +23,7 @@ Not a `{ }` / `fn -> T` hunt. Not Lean. Not a per-field helper catalogue as the 
 | Predicate | Gates `when` (`kind == "hi"`, `cancel ∈ {09,10}`, And of those) |
 | Eval | `eval_schema` — one photo ⊆ region. `eval_rewrite` — only when `rewrite` names a write: P on **pre**, I on **write** |
 
-Sugar (`#[enum_]`, `#[required_if]`, `#[refine]`, `#[when]`, `#[leaf]`) only **writes** the Schema. Lift walks a Schema struct by default; `#[leaf]` opts out.
+Sugar (`#[enum_]`, `#[required_if]`, `#[refine]`, `#[unique]`, `#[when]`, `#[leaf]`) only **writes** the Schema. Lift walks a Schema struct by default; `#[leaf]` opts out.
 
 Toy: `kind ∈ {hi,bye}`; `kind=hi ⇒ name defined`. Illegal: hi + name **Absent**. Unobserved is not Absent.
 
@@ -122,7 +122,7 @@ length {min max}   =  code points of a string, or items of a list
 
 **A rule by name.** A tree is a node whose kids are trees: the rule has to mention itself. `Rule::named("Tree")` makes the name first; its body is bound after, so the body can `use` the name. Scoring ends when the value does, because each use goes one level into it. A rule that never reaches the value (`X = use X`) is cut off 64 deep and is Undecidable — not a pass, not a fail, not a crash. A name has no expand-time quote: like `nested`, it is scored at runtime.
 
-**Cmp.** One arm compares a slot to another place in the same photo, named by a dotted path; the operator is data (`eq_field` · `le_field` · `lt_field` · `ge_field` · `gt_field`), not five arms. `eq_field` holds the slot equal: Both sides resolve alike: the longest flat key that matches, then down through records — a `Whole` without the member surely lacks it, an observed `Record` without it was not looked at, and a scalar has no members at all. Pass only when every real pair is equal; a `OneOf` on either side is paths, so one unequal pair that really happens is a Fail; Absent equals Absent; a hole on either side is Undecidable. This is the joined photo: `accounts.escrow.maker == accounts.maker.pubkey` is one invariant, not a second checker.
+**Cmp.** One arm compares a slot to another place in the same photo, named by a dotted path; the operator is data (`eq_field` · `le_field` · `lt_field` · `ge_field` · `gt_field`), not five arms. `eq_field` holds the slot equal: Both sides resolve alike: the longest flat key that matches, then down through records — a `Whole` without the member surely lacks it, an observed `Record` without it was not looked at, and a scalar has no members at all. Pass only when the two sides are equal; Absent equals Absent; a hole on either side is Undecidable. This is the joined photo: `accounts.escrow.maker == accounts.maker.pubkey` is one invariant, not a second checker.
 
 The ordered four are about **numbers and nothing else**: as text "11" < "3", which is exactly the wrong verdict the kinds law forbids. A Known side that is not a number — a string, a boolean, nothing at all — has no place in an order, and that is a Fail, not a shrug; holes stay Undecidable. So a camera that decodes an integer that enters an order must say so: `Fact::Num` states a number, where `Fact::Lit` states its digits.
 
@@ -427,31 +427,39 @@ Tiling (when `schema.width` is set): overlap / past-end Fail. Holes are padding.
 
 ## Facts
 
-A photo is a label on a closed box. **γ** is what could be in the box: the real values the label stands for. This table is the meaning of every label, and nothing else is.
+A photo is built from **one pair of primitives** (`Slot` and `Partial`), with one word — `Unseen` — at two levels:
 
-| Label | What could be in the box |
-|---|---|
-| `Known a` | exactly `a` — a string, a number, a boolean or null |
-| `OneOf {…}` | each of these — and **each one really happens**, on some path |
-| `Unknown` | some value that **is there**; which one is not known |
-| `Absent` | not there |
-| no label (unobserved) | anything at all, **including not there** |
-| `Array` | a list, item by item |
-| `Record` | a record whose seen names match; other names may exist |
-| `Whole` | a record whose names match, and there are no others |
+```text
+Slot (is anything here?)
+  Unseen { except }     not looked at yet — anything not in `except`, including Absent
+  Absent                looked: nothing here
+  Present(Partial)      looked: something here
 
-The table gives Eval two duties and Observe one.
+Partial (what is here?)
+  Unseen { except }     here, value not seen — any value not in `except`, never Absent
+  Scalar(Atom)          "hi", 5, true, null
+  List([Slot])          a list, item by item
+  Object(fields, others)
+                        a record: `others: Unseen` is open; `others: Absent` is closed (whole)
+```
 
-- Eval may say **Pass** only if everything in the box is legal.
-- Eval may say **Fail** only if nothing in the box is legal — for a `OneOf`, nothing on some path.
-- Otherwise Eval says Undecidable.
-- Observe may write a label only if the real value is in its box.
+(In Scott's domain order, `Unseen` is `⊥`, `Absent` is `Nothing`, and `Present` is `Just`, paired with `except` sets so negative branch knowledge sits inside the same order.)
 
-"Fail only Known-illegal" is the second duty. "Unknown ≠ Fail" and "Unobserved ≠ Absent" are rows of the table.
+**Information order (`x ⊑ y` — `y` knows at least as much as `x`):**
+- `Unseen(A) ⊑ Unseen(B)` and `Partial::Unseen(A) ⊑ Partial::Unseen(B)` when `A ⊆ B`.
+- `Unseen(A) ⊑ Absent`, and `Unseen(A) ⊑ Present(p)` when `Partial::Unseen(A) ⊑ p`.
+- `Partial::Unseen(A) ⊑ Scalar(s)` when `s` is not a string in `A`, and `⊑` any `List` or `Object`.
+- Lists compare item by item at the same length; Objects compare field by field (a missing key reads as `others`) with `Others::Unseen ⊑ Others::Absent`.
 
-**Unknown is a claim.** It says the value is there, and `absent` fails it. A write the observer could not read may have written `None`, so it gets **no label** (`Fact::Unobserved`). `Unknown` is kept for what is known to be there and not read: `Some(f())`, a `format!`, an item of a list. To forget a field is to remove its label, never to write `Unknown`.
+**γ** is every hole-free full value `v` with `photo ⊑ v`: replace every `Unseen { except }` with any real thing not in `except`. This gives Eval two laws and Observe one:
 
-`tests/gamma.rs` holds Eval to both duties by opening every box: each rule, on each photo over a small set of values, against every real value that photo could stand for. It also checks that an exact photo always gets a verdict, and that learning more never flips one.
+- **Right on full values:** on a photo with no `Unseen` (and `others: Absent`), any verdict Eval gives is the true answer.
+- **Monotone:** if `x ⊑ y`, then `Eval(x) ⊑ Eval(y)` — learning more turns `Undecidable` into `Pass` or `Fail`, and **never** flips `Pass` ↔ `Fail`.
+- **Observe is sound:** `photo ⊑ real value`.
+
+"Fail only Known-illegal", "Unknown ≠ Fail", and "Unobserved ≠ Absent" all follow from these laws: `Slot::Unseen` and `Slot::Absent` are different points, and `Slot::Present(Partial::Unseen)` sits above `Slot::Unseen` — a write that may have written `None` stays `Slot::Unseen` (`Fact::Unobserved`), while `Some(f())` or a `format!` is `Slot::Present(Partial::Unseen)` (so `absent` fails it, while `defined` stays Undecidable rather than turning an unread `"unknown"` slot into a pass). To forget a field is to drop it to `Slot::Unseen` (moving down the order is always safe).
+
+`tests/gamma.rs` holds Eval to both laws by generating full values (including lists and objects) and blurring them into every `photo ⊑ v`: checking that full values decide and blurred photos are monotone.
 
 “Can be wrong” is runtime Observe / tests.
 
@@ -463,7 +471,7 @@ Observe = **fold of updates** `M = ValueCtx → ValueCtx` (last write wins):
 
 `.put(Fact)` · `.lit` · `.absent` · `.with_wire` · `.unknown` · `.forget` · `.exclude`
 
-Last write wins: a later `.lit` / `.absent` / … on a field drops its `exclude`. That is the ending picture. Without `rewrite` there is no old/new — `when` / `required_if` see that one photo. `#[when(P, rewrite I)]` is what opens the pair: P on **pre**, I on the write, scored **at the `=`**.
+Last write wins: `.exclude` adds to the slot's `except` set (on `Unseen`), and any later write to that slot replaces it cleanly — no side map needed. That is the ending picture. Without `rewrite` there is no old/new — `when` / `required_if` see that one photo. `#[when(P, rewrite I)]` is what opens the pair: P on **pre**, I on the write, scored **at the `=`**.
 
 **A transition is one photo.** `joined([("pre", a), ("data", d), ("post", b)])`
 seats named parts as the members of one `ValueCtx`; there is no transition
@@ -472,7 +480,7 @@ and a nested walk reach `pre.state` through the part the same way — so the
 state machine (`when(pre.state == "Open", one_of(Cancelled))` on `post.state`),
 the frozen field (`eq_field("pre.owner")`) and the nested account check are
 the existing arms, scored by the same Eval. A part photographed whole seats
-`Whole`; an observation seats `Record`; the joined photo is itself an
+`Others::Absent`; an observation seats `Others::Unseen`; the joined photo is itself an
 observation, so an unseated name — a ghost not yet written — stays open.
 Unfold's `when(P, rewrite I)` is the micro case of the same shape, at one
 `=`, with unprefixed pre.
@@ -528,9 +536,9 @@ Unfold is **one** backend. It is **not** the camera. Layout is **not** Unfold.
 **Driver (not a new camera):** `#[derive(Schema)]` Unfolds `{crate}/src` at expand time. Fail is `compile_error!` (`cargo build`). Every rewrite of that type is a site. `#[except("why")]` mutes **that fn as a site** (reason required). Follow from other sites still enters it. `#[transition]` is an extra, per-fn stapler.
 
 **A live value is seen whole.** The derive also writes the Observe for a value
-in hand: `conformance_photo(&self)` writes every field — a kind for each
-scalar, `Absent` for a `None`, a nested Schema struct as `Whole` — and marks
-the photo whole. A field it cannot read is Unknown: there, not known, never
+in hand: `conformance_photo(&self)` writes every field — a scalar for each
+atom, `Absent` for a `None`, a nested Schema struct with `Others::Absent` — and marks
+the photo whole (`Others::Absent`). A field it cannot read is `Present(Unseen)`: there, not known, never
 skipped, because a skip in a whole photo would say Absent, which is more than
 is known. `conformance_check(&self)` is Eval on that photo: the runtime half
 in one line.
@@ -555,9 +563,9 @@ A struct literal is a new value: what was known before is kept only for a struct
 
 **Path split:** don’t union ctxs across `if` arms. Eval each return. `else` of `kind=="hi"` **excludes** hi — `do_m` there is not the hi tuple.
 
-Eval keeps the same law. A `one_of` photo is several paths, not one value: a predicate reads **one path at a time**, wherever the field sits under `and` / `or` / `not`, in a `when` at any depth and in a rewrite's *P*. So `not(kind=="hi")` and `kind=="bye"` are the same slice of a `{hi, bye}` photo. Reading the set as one value is the union this law forbids — it skips a path that really runs. The field being scored is split the same way before any rule reads it: on `{hi, bye}`, `any(one_of(hi), one_of(bye))` passes, because hi passes its first half and bye its second.
+**A test that names several values splits the path: one path per value.** `if kind == "hi" || kind == "bye"` on a field nobody wrote is two `then` paths — one where kind is hi, one where it is bye — and one `else`. So is a `match` arm `"hi" | "bye"`. A photo holds one value per field, or a hole; it never holds "one of these". Packing the paths into one photo is the union this law forbids: it loses which value of one field went with which value of another, and every reader would have to unpack it again.
 
-A test **narrows** the photo; it does not overwrite it. Each branch sees what was already known *and* what the test adds. `if kind == "hi"` on a photo that says bye has no `then` path; on `{hi, bye}` each value goes to its own side; on a field nobody wrote, `then` is hi and `else` excludes it. A branch whose test cannot hold is not a path — and a test that is a **literal** runs as the literal says: `if true` has no else path, `while true` is a `loop`, `while false` has no body, a `for` over a literal range that is never empty enters at least once, and over an empty one not at all. Only a literal says; a test or range the walk cannot read keeps both paths.
+A test **narrows** the photo; it does not overwrite it. Each branch sees what was already known *and* what the test adds. `if kind == "hi"` on a photo that says bye has no `then` path; on a field nobody wrote, `then` is hi and `else` excludes it. A branch whose test cannot hold is not a path — and a test that is a **literal** runs as the literal says: `if true` has no else path, `while true` is a `loop`, `while false` has no body, a `for` over a literal range that is never empty enters at least once, and over an empty one not at all. Only a literal says; a test or range the walk cannot read keeps both paths.
 
 A **loop** is the same law, repeated. A trip round the body is one more path, with the standing of an `if` branch — nothing is unioned. The photos at the top of the loop are collected until a trip brings back one that was already there; then every way of leaving has been seen. A path leaves by the test failing, by `break` (to the loop it names), or by `return`. `while` and `for` have a path that skips the body; `loop` does not. This always ends while fields hold literals from the source. A loop that keeps making new photos is cut off at 32, and every field is then forgotten — never guessed at.
 
@@ -595,7 +603,7 @@ A consumer's checker is this algebra with its own Observe backends and drivers �
 1. **Observe API** — `Fact` + `observe` fold; locators seat the read.
 2. **Unfold** — AST Observe: `self`/`m` rewrite, path split, field-follow, Unobserved ≠ Fail.
 3. **Law in sugar** — `when(P, I)` photo; `when(P, rewrite I)` edit; tiling; `refine`; `unique`; list `one_of` each.
-4. **Nested** — `AbsVal::Record`; lift walks a Schema struct (`report.code`). `#[leaf]` opts out. Sums / leaves / structs without Schema are not walked.
+4. **Nested** — `Partial::Object`; lift walks a Schema struct (`report.code`). `#[leaf]` opts out. Sums / leaves / structs without Schema are not walked.
 5. **YAML** — all legality is under generated `schemas`: locators plus `one_of` / `matches` / `defined` / `unique` / `when`, transitions as `rewrites`, and consumer predicate names as `refine`. The consumer resolves those names to `Refine a`; they are not kernel arms. Layout, runtime config and Rust sources are Observe backends for the same Eval.
 6. **Frontend** — `SchemaData` / `InvData` / `Refines`: data lowers to `Schema`; a domain
    name resolves at build; unknown name or bad pattern is a build error, not a dropped
@@ -618,12 +626,11 @@ A consumer's checker is this algebra with its own Observe backends and drivers �
     writer-derived `#` namespace; name clashes are seat-time errors; `defs`
     clash loudly; a schema has a content id.
 
-**Next (honest):** Path-splitting stays top-level: a `OneOf` inside a record
-decides a predicate only when every member agrees, else cannot-tell. A
+**Next (honest):** A
 ghost's computation is the camera's word — the guard is the rule generated
 beside it and a planted-bug test, not Eval. A schema that states one rule
 from two seats (a flat leaf and a nested walk) reports one violation from
-each seat. `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); `#[unique]`; a language-owned layout-file reader. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
+each seat. `#[when(P, shape(scalar\|array))]` (one string on one version / a list on another); a language-owned layout-file reader. `unique` compares scalar items only: an item it cannot compare (a record, a list, an absent) leaves the list Undecidable, never Pass — whether two equal records are a duplicate is not decided yet. Unfold still writes strings only, and never a whole record — so a `Refine Value` is Undecidable at expand time. A `#[derive(Default)]` is not read, though its values are known. A value only reaches the build through literals: a field set from a variable, an argument or a file is not known, and gives no verdict. A method or helper outside the crate that takes the message is forgotten on (rule 4): it has no signature or body here, and an author cannot annotate what is not theirs. How often that happens on real code is not yet measured. `#[reads]` / `#[writes]` are trusted, like `#[except]`: a wrong one is a wrong answer. Zod, asked and not read: a record whose names have a rule of their own, `multipleOf`, a pattern with a piece that has no Rust rewrite, the formats that run code (url, ipv6, base64, jwt, duration), a transform's function and what a catch puts in place, and code (`refine`, `custom`). The photo still cannot hold a `Date`, a bigint, a `Map` or a `Set`: those are holes, so a rule about them is Undecidable even when Zod is asked. A `when` whose tag holds a list is Undecidable, not false. Not kernel: `shape` as `#`, rustc `typeof` as *P*, a left-over code read as a one-member `one_of` (that is not the version's set).
 
 Not in scope unless we reopen: Lean / ∀ `for_protocol`, rewriting a consumer's `map()` so the walk can see it.
 

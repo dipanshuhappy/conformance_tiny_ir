@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use conformance_lang::{AbsVal, Fact, ValueCtx};
+use conformance_lang::{Fact, Slot, ValueCtx};
 
 use crate::packed::observe_packed_as;
 use crate::{merge, Codec, Codecs, Layout};
@@ -50,14 +50,14 @@ pub fn observe_instruction(
             let Some(meta) = ix.accounts.get(i) else {
                 return ctx.put(&key, Fact::Absent);
             };
-            let mut record: BTreeMap<String, AbsVal> = account_photos
+            let mut record: BTreeMap<String, Slot> = account_photos
                 .get(i)
                 .and_then(Option::as_ref)
-                .map(|photo| photo.values.clone())
+                .map(|photo| photo.root.fields.clone())
                 .unwrap_or_default();
-            record.insert("pubkey".into(), AbsVal::known(bs58::encode(meta.pubkey).into_string()));
-            record.insert("is_signer".into(), AbsVal::known(meta.is_signer.to_string()));
-            record.insert("is_writable".into(), AbsVal::known(meta.is_writable.to_string()));
+            record.insert("pubkey".into(), Slot::known(bs58::encode(meta.pubkey).into_string()));
+            record.insert("is_signer".into(), Slot::known(meta.is_signer.to_string()));
+            record.insert("is_writable".into(), Slot::known(meta.is_writable.to_string()));
             ctx.record(&key, record)
         })
 }

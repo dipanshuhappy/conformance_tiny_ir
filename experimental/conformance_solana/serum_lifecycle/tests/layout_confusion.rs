@@ -120,7 +120,7 @@ fn v1_reader_on_a_real_v2_market_drops_owed_rebates() {
             "fee_rate_bps",
             "asks",
         ] {
-            assert_eq!(photo.values.get(slot), truth.values.get(slot), "{slot}");
+            assert_eq!(photo.read(slot), truth.read(slot), "{slot}");
         }
     }
 }

@@ -5,11 +5,12 @@
 //! { "value":  { "kind": "hi", "note": null }, "unknown": ["at"] }
 //! ```
 //!
-//! `values` is an **observation**: a missing key was not looked at, and `null`
-//! is the fact "this is Absent". `value` is the value itself: nothing is
-//! unobserved, a missing key is Absent — and `null` is free to be the value
-//! null. `unknown` lists paths that are there and could not be handed over.
-//! A photo in the wrong shape is an error, never read as all-unobserved: that
+//! `values` is an **observation** (`Others::Unseen`): a missing key was not
+//! looked at, and `null` is `Slot::Absent`. `value` is the value itself
+//! (`Others::Absent`): nothing is unobserved, a missing key is `Slot::Absent` —
+//! and `null` is free to be the value null. `unknown` lists paths that are
+//! there and could not be handed over (`Slot::Present(Partial::Unseen)`). A
+//! photo in the wrong shape is an error, never read as all-unobserved: that
 //! would score green on a Schema that could never have gone red.
 
 use std::collections::btree_map::Entry;
@@ -17,41 +18,30 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use crate::absval::{AbsVal, Atom};
+use crate::absval::{Object, Others, Partial, Slot};
 use crate::ir::ValueCtx;
 
-/// The two ways a photo hands over a value. They differ in exactly two
-/// readings, and in nothing else.
-#[derive(Clone, Copy, PartialEq)]
-enum Seen {
-    Observed,
-    Whole,
-}
-
-/// JSON → one photo value, consuming the parsed tree (strings move, not copy).
-/// No markers: an object is always a record.
-fn abs(v: Value, seen: Seen) -> AbsVal {
+/// JSON → one photo slot, consuming the parsed tree (strings move, not copy).
+/// No markers: an object is always `Partial::Object`.
+fn slot_of(v: Value, others: Others) -> Slot {
     match v {
-        Value::String(s) => AbsVal::Known(Atom::Str(s)),
+        Value::String(s) => Slot::known(s),
         // serde_json holds no NaN or infinity, so every number has an f64.
-        Value::Number(n) => n.as_f64().map_or(AbsVal::Unknown, AbsVal::num),
-        Value::Bool(b) => AbsVal::bool(b),
-        Value::Null if seen == Seen::Whole => AbsVal::Known(Atom::Null),
-        Value::Null => AbsVal::Absent,
-        Value::Array(xs) => AbsVal::Array(xs.into_iter().map(|x| abs(x, seen)).collect()),
+        Value::Number(n) => n.as_f64().map_or_else(Slot::unknown, Slot::num),
+        Value::Bool(b) => Slot::bool(b),
+        Value::Null if others == Others::Absent => Slot::null(),
+        Value::Null => Slot::Absent,
+        Value::Array(xs) => Slot::list(xs.into_iter().map(|x| slot_of(x, others)).collect()),
         Value::Object(m) => {
-            let members = m.into_iter().map(|(k, v)| (k, abs(v, seen))).collect();
-            match seen {
-                Seen::Observed => AbsVal::Record(members),
-                Seen::Whole => AbsVal::Whole(members),
-            }
+            let fields = m.into_iter().map(|(k, v)| (k, slot_of(v, others))).collect();
+            Slot::Present(Partial::Object(Object::with_fields(fields, others)))
         }
     }
 }
 
-/// Mark one path Unknown. Unknown is a fact about the *observation*, so it
-/// lives outside the value tree and cannot collide with a real key.
-fn set_unknown(values: &mut BTreeMap<String, AbsVal>, path: &str) -> Result<(), String> {
+/// Mark one path present-but-unseen. This is a fact about the *observation*,
+/// so it lives outside the value tree and cannot collide with a real key.
+fn set_unknown(fields: &mut BTreeMap<String, Slot>, path: &str) -> Result<(), String> {
     let conflict = || format!("`{path}` is listed both as a value and as unknown");
     let mut segs = path.split('.');
     let head = segs
@@ -60,24 +50,25 @@ fn set_unknown(values: &mut BTreeMap<String, AbsVal>, path: &str) -> Result<(), 
         .ok_or("empty unknown path")?;
     let rest: Vec<&str> = segs.collect();
     let Some((leaf, mids)) = rest.split_last() else {
-        return match values.entry(head.into()) {
+        return match fields.entry(head.into()) {
             Entry::Vacant(e) => {
-                e.insert(AbsVal::Unknown);
+                e.insert(Slot::unknown());
                 Ok(())
             }
             Entry::Occupied(_) => Err(conflict()),
         };
     };
-    // The write under this path was observed, so its parent Record exists.
-    let mut cur = values
+    // The write under this path was observed, so its parent Object exists.
+    let mut cur = fields
         .entry(head.into())
-        .or_insert_with(|| AbsVal::Record(BTreeMap::new()));
+        .or_insert_with(|| Slot::object(BTreeMap::new()));
     for seg in mids {
         cur = match cur {
-            AbsVal::Record(m) | AbsVal::Whole(m) => m
+            Slot::Present(Partial::Object(obj)) => obj
+                .fields
                 .entry((*seg).into())
-                .or_insert_with(|| AbsVal::Record(BTreeMap::new())),
-            AbsVal::Array(xs) => seg
+                .or_insert_with(|| Slot::object(BTreeMap::new())),
+            Slot::Present(Partial::List(xs)) => seg
                 .parse::<usize>()
                 .ok()
                 .and_then(|i| xs.get_mut(i))
@@ -86,14 +77,14 @@ fn set_unknown(values: &mut BTreeMap<String, AbsVal>, path: &str) -> Result<(), 
         };
     }
     match cur {
-        AbsVal::Record(m) | AbsVal::Whole(m) => match m.entry((*leaf).into()) {
+        Slot::Present(Partial::Object(obj)) => match obj.fields.entry((*leaf).into()) {
             Entry::Vacant(e) => {
-                e.insert(AbsVal::Unknown);
+                e.insert(Slot::unknown());
                 Ok(())
             }
             Entry::Occupied(_) => Err(conflict()),
         },
-        AbsVal::Array(_) => Err(format!(
+        Slot::Present(Partial::List(_)) => Err(format!(
             "`{path}`: an array element already has a value in `values`; mark the whole array, or a field of a record inside it"
         )),
         _ => Err(format!("`{path}`: parent is a value, not a record")),
@@ -109,16 +100,16 @@ impl ValueCtx {
         else {
             return Err("photo must be an object".into());
         };
-        let (values, seen) = match (top.remove("values"), top.remove("value")) {
+        let (values, others) = match (top.remove("values"), top.remove("value")) {
             (Some(_), Some(_)) => {
                 return Err(
                     "photo has both `values` and `value`; it is an observation or a whole value, not both"
                         .into(),
                 )
             }
-            (None, None) => (Map::new(), Seen::Observed),
-            (Some(Value::Object(m)), None) => (m, Seen::Observed),
-            (None, Some(Value::Object(m))) => (m, Seen::Whole),
+            (None, None) => (Map::new(), Others::Unseen),
+            (Some(Value::Object(m)), None) => (m, Others::Unseen),
+            (None, Some(Value::Object(m))) => (m, Others::Absent),
             (Some(_), None) => return Err("photo `values` must be an object".into()),
             (None, Some(_)) => return Err("photo `value` must be an object".into()),
         };
@@ -154,11 +145,11 @@ impl ValueCtx {
         }
 
         let mut ctx = ValueCtx {
-            whole: seen == Seen::Whole,
-            ..ValueCtx::default()
+            root: Object::with_fields(BTreeMap::new(), others),
+            wire: BTreeMap::new(),
         };
         for (field, v) in values {
-            ctx.values.insert(field, abs(v, seen));
+            ctx.root.fields.insert(field, slot_of(v, others));
         }
         for path in unknown {
             let Value::String(path) = path else {
@@ -169,7 +160,7 @@ impl ValueCtx {
                     "`{path}`: `#` names a ghost, which a message cannot write"
                 ));
             }
-            set_unknown(&mut ctx.values, &path)?;
+            set_unknown(&mut ctx.root.fields, &path)?;
         }
         Ok(ctx)
     }

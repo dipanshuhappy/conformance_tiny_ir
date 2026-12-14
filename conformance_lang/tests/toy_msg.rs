@@ -1,8 +1,8 @@
 use conformance_lang::{
     absent, all, eval_schema, matches as matches_text, msg_toy_schema, nested, observe, one_of,
     or_absent, pred_defined, pred_eq, pred_in, pred_not, refine, refine_score, shape, undecidable,
-    unique, when, AbsVal, Fact, Field, FindingKind, Form, Invariant, Locator, Predicate, Refine,
-    Schema, ValueCtx,
+    unique, when, Atom, Fact, Field, FindingKind, Form, Invariant, Locator, Partial, Predicate,
+    Refine, Schema, Slot, ValueCtx,
 };
 
 /// Domain crate (a consumer would own these). Typed `Refine<str>`; Schema erases.
@@ -56,17 +56,6 @@ fn hand_ctx_bye_without_name_passes() {
     assert!(report.ok(), "{:?}", report.findings);
 }
 
-#[test]
-fn one_of_kind_with_absent_name_fails_hi_arm() {
-    let schema = msg_toy_schema();
-    let ctx = ValueCtx::default()
-        .one_of("kind", ["hi", "bye"])
-        .absent("name");
-    let report = eval_schema(&schema, &ctx, None);
-    assert!(!report.ok());
-    assert!(report.fails().any(|f| f.field == "name"));
-}
-
 /// One rule on `name`, nothing else: the photo is the only thing that varies.
 fn name_rule(rule: Invariant) -> Schema {
     Schema {
@@ -83,47 +72,40 @@ fn name_rule(rule: Invariant) -> Schema {
     }
 }
 
-/// `kind` is hi on one path and bye on another. A bye with a name is illegal,
-/// however the rule spells "bye": `kind == bye` and `not(kind == hi)` are the
-/// same slice of this photo.
+/// A bye with a name is illegal, however the rule spells "bye": `kind == bye`
+/// and `not(kind == hi)` are the same slice of the bye photo.
 #[test]
-fn not_predicate_reads_each_path_of_a_one_of_photo() {
-    let ctx = ValueCtx::default()
-        .one_of("kind", ["hi", "bye"])
-        .lit("name", "Ada");
+fn not_predicate_reads_the_same_slice_as_eq() {
+    let bye = ValueCtx::default().lit("kind", "bye").lit("name", "Ada");
     let spelled = name_rule(when(pred_eq("kind", "bye"), absent()));
     let negated = name_rule(when(pred_not(pred_eq("kind", "hi")), absent()));
     for schema in [&spelled, &negated] {
-        let report = eval_schema(schema, &ctx, None);
-        let fail = report.fails().next().expect("the bye path has a name");
+        let report = eval_schema(schema, &bye, None);
+        let fail = report.fails().next().expect("the bye photo has a name");
         assert_eq!(fail.field, "name");
         assert!(fail.message.contains("absent"), "{}", fail.message);
     }
 }
 
-/// The same split, one level down: a `when` inside `all` is still a `when`.
+/// One level down: a `when` inside `all` is still a `when`.
 #[test]
-fn not_predicate_splits_inside_a_compose() {
-    let ctx = ValueCtx::default()
-        .one_of("kind", ["hi", "bye"])
-        .lit("name", "Ada");
+fn not_predicate_inside_a_compose() {
+    let bye = ValueCtx::default().lit("kind", "bye").lit("name", "Ada");
     let schema = name_rule(Invariant::All(vec![when(
         pred_not(pred_eq("kind", "hi")),
         absent(),
     )]));
-    assert!(eval_schema(&schema, &ctx, None).fails().any(|f| f.field == "name"));
+    assert!(eval_schema(&schema, &bye, None).fails().any(|f| f.field == "name"));
 }
 
-/// The split must not invent a Fail: no path here is a bye with a name.
+/// `not` must not invent a Fail: neither photo here is a bye with a name.
 #[test]
-fn not_predicate_passes_when_no_path_is_illegal() {
+fn not_predicate_passes_when_no_photo_is_illegal() {
     let schema = name_rule(when(pred_not(pred_eq("kind", "hi")), absent()));
-    let only_hi = ValueCtx::default().one_of("kind", ["hi"]).lit("name", "Ada");
-    assert!(eval_schema(&schema, &only_hi, None).findings.is_empty());
-    let no_name = ValueCtx::default()
-        .one_of("kind", ["hi", "bye"])
-        .absent("name");
-    assert!(eval_schema(&schema, &no_name, None).findings.is_empty());
+    let hi = ValueCtx::default().lit("kind", "hi").lit("name", "Ada");
+    assert!(eval_schema(&schema, &hi, None).findings.is_empty());
+    let bye = ValueCtx::default().lit("kind", "bye").absent("name");
+    assert!(eval_schema(&schema, &bye, None).findings.is_empty());
 }
 
 /// A rule that cannot decide: the host it would ask is down.
@@ -154,19 +136,19 @@ fn all_fails_a_known_illegal_value_whichever_rule_comes_first() {
     assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Undecidable]);
 }
 
-/// The same law across paths. On the `bye` path the rule cannot decide; on the
-/// `hi` path a name is Known-illegal. The first path may not hide the second.
+/// Each path is its own photo with its own verdict. On the `bye` path the rule
+/// cannot decide; on the `hi` path a name is Known-illegal — and the bye
+/// path's shrug never reaches the hi path's Fail.
 #[test]
-fn when_fails_a_known_illegal_path_behind_an_undecided_one() {
-    let ctx = ValueCtx::default()
-        .one_of("kind", ["bye", "hi"])
-        .lit("name", "Ada");
+fn each_path_keeps_its_own_verdict() {
     let per_path = Invariant::All(vec![
         when(pred_eq("kind", "bye"), cannot_tell()),
         when(pred_eq("kind", "hi"), absent()),
     ]);
     let schema = name_rule(when(pred_in("kind", &["bye", "hi"]), per_path));
-    assert_eq!(kinds_of(&schema, &ctx), [FindingKind::Fail]);
+    let on = |kind| ValueCtx::default().lit("kind", kind).lit("name", "Ada");
+    assert_eq!(kinds_of(&schema, &on("hi")), [FindingKind::Fail]);
+    assert_eq!(kinds_of(&schema, &on("bye")), [FindingKind::Undecidable]);
 }
 
 /// A predicate is three-valued too. `true or ?` is true and `false and ?` is
@@ -510,6 +492,31 @@ fn else_of_hi_excludes_so_when_skips() {
 }
 
 #[test]
+fn unseen_except_hi_decides_not_hi_and_never_falsely_fails_lists() {
+    // `Unseen({"hi"})` rules out the string `"hi"`, so `not(kind == "hi")` is
+    // true and fires `absent` on `name`.
+    let schema = name_rule(when(pred_not(pred_eq("kind", "hi")), absent()));
+    let ctx = ValueCtx::default().exclude("kind", "hi").lit("name", "Ada");
+    assert!(matches!(ctx.read("kind"), Slot::Unseen(ex) if ex.contains("hi")));
+    let report = eval_schema(&schema, &ctx, None);
+    assert!(
+        report.fails().any(|f| f.field == "name" && f.message.contains("absent")),
+        "{:?}",
+        report.findings
+    );
+
+    // `one_of(&["hi"])` also accepts `["hi"]` (a list), which `except` does
+    // not rule out — so it stays Undecidable rather than falsely failing.
+    let one = slot("kind", one_of(&["hi"]));
+    let report = eval_schema(&one, &ctx, None);
+    assert!(report.ok(), "{:?}", report.findings);
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.kind == FindingKind::Undecidable && f.field == "kind"));
+}
+
+#[test]
 fn sugar_derive_matches_hand_schema() {
     use conformance_macros::Schema;
 
@@ -625,8 +632,11 @@ fn sugar_required_if_and_in() {
 }
 
 #[test]
-fn absval_known_helper() {
-    assert_eq!(AbsVal::known("hi"), AbsVal::Known("hi".into()));
+fn slot_known_helper() {
+    assert_eq!(
+        Slot::known("hi"),
+        Slot::Present(Partial::Scalar(Atom::Str("hi".into())))
+    );
     let _ = Predicate::Eq {
         field: "kind".into(),
         lit: "hi".into(),
@@ -825,7 +835,7 @@ fn one_of_on_single_and_each_of_multiple() {
     assert!(eval_schema(&schema, &ValueCtx::default().lit("method", "01"), None).ok());
     let list_ok = ValueCtx::default().array_of(
         "method",
-        vec![AbsVal::known("01"), AbsVal::known("09")],
+        vec![Slot::known("01"), Slot::known("09")],
     );
     assert!(
         eval_schema(&schema, &list_ok, None).ok(),
@@ -834,14 +844,14 @@ fn one_of_on_single_and_each_of_multiple() {
     );
     let list_bad = ValueCtx::default().array_of(
         "method",
-        vec![AbsVal::known("01"), AbsVal::known("77")],
+        vec![Slot::known("01"), Slot::known("77")],
     );
     assert!(eval_schema(&schema, &list_bad, None)
         .fails()
         .any(|f| f.field == "method"));
     let list_unk = ValueCtx::default().array_of(
         "method",
-        vec![AbsVal::known("01"), AbsVal::Unknown],
+        vec![Slot::known("01"), Slot::unknown()],
     );
     let u = eval_schema(&schema, &list_unk, None);
     assert!(u.ok());
@@ -857,16 +867,47 @@ fn unique_fails_duplicate_list() {
     assert!(eval_schema(&schema, &ValueCtx::default().lit("method", "01"), None).ok());
     let dups = ValueCtx::default().array_of(
         "method",
-        vec![AbsVal::known("01"), AbsVal::known("01")],
+        vec![Slot::known("01"), Slot::known("01")],
     );
     assert!(eval_schema(&schema, &dups, None)
         .fails()
         .any(|f| f.field == "method"));
     let ok = ValueCtx::default().array_of(
         "method",
-        vec![AbsVal::known("01"), AbsVal::known("02")],
+        vec![Slot::known("01"), Slot::known("02")],
     );
     assert!(eval_schema(&schema, &ok, None).ok());
+}
+
+/// `unique` never says Pass about an item it did not compare.
+#[test]
+fn unique_is_undecidable_on_an_item_it_cannot_compare() {
+    use std::collections::BTreeMap;
+    let schema = slot("method", unique());
+    let rec = || Slot::whole(BTreeMap::from([("sku".to_string(), Slot::known("A1"))]));
+    let cases = [
+        ("two equal records", vec![rec(), rec()]),
+        ("two absent items", vec![Slot::Absent, Slot::Absent]),
+        ("two equal lists", vec![
+            Slot::list(vec![Slot::known("a")]),
+            Slot::list(vec![Slot::known("a")]),
+        ]),
+    ];
+    for (what, items) in cases {
+        let report = eval_schema(&schema, &ValueCtx::default().array_of("method", items), None);
+        assert_eq!(report.fails().count(), 0, "{what}: {:?}", report.findings);
+        assert!(
+            report.findings.iter().any(|f| f.kind == FindingKind::Undecidable
+                && f.field == "method"
+                && f.message.contains("not compared")),
+            "{what} must not pass: {:?}",
+            report.findings
+        );
+    }
+    // A Known duplicate still fails, even after an item that cannot be compared.
+    let dup = ValueCtx::default()
+        .array_of("method", vec![rec(), Slot::known("01"), Slot::known("01")]);
+    assert!(eval_schema(&schema, &dup, None).fails().any(|f| f.message.contains("duplicates")));
 }
 
 fn erro_schema() -> Schema {
@@ -904,12 +945,12 @@ fn nested_record_walks_inner_one_of() {
     let schema = wrap_schema();
     let ok = ValueCtx::default().record(
         "report",
-        [("code".into(), AbsVal::known("01"))],
+        [("code".into(), Slot::known("01"))],
     );
     assert!(eval_schema(&schema, &ok, None).ok());
     let bad = ValueCtx::default().record(
         "report",
-        [("code".into(), AbsVal::known("99"))],
+        [("code".into(), Slot::known("99"))],
     );
     let report = eval_schema(&schema, &bad, None);
     assert!(
@@ -937,14 +978,14 @@ fn nested_array_walks_each_record() {
     let ok = ValueCtx::default().array_of(
         "exts",
         vec![
-            AbsVal::Record([("code".into(), AbsVal::known("01"))].into()),
-            AbsVal::Record([("code".into(), AbsVal::known("02"))].into()),
+            Slot::object([("code".into(), Slot::known("01"))].into()),
+            Slot::object([("code".into(), Slot::known("02"))].into()),
         ],
     );
     assert!(eval_schema(&schema, &ok, None).ok());
     let bad = ValueCtx::default().array_of(
         "exts",
-        vec![AbsVal::Record([("code".into(), AbsVal::known("99"))].into())],
+        vec![Slot::object([("code".into(), Slot::known("99"))].into())],
     );
     assert!(
         eval_schema(&schema, &bad, None)
@@ -992,12 +1033,12 @@ fn sugar_nested_option_struct() {
     let schema = Wrap::conformance_schema();
     let ok = ValueCtx::default().record(
         "report",
-        [("code".into(), AbsVal::known("01"))],
+        [("code".into(), Slot::known("01"))],
     );
     assert!(eval_schema(&schema, &ok, None).ok());
     let bad = ValueCtx::default().record(
         "report",
-        [("code".into(), AbsVal::known("99"))],
+        [("code".into(), Slot::known("99"))],
     );
     assert!(eval_schema(&schema, &bad, None)
         .fails()
@@ -1030,7 +1071,7 @@ fn leaf_opts_out_of_nested_walk() {
     );
     let bad = ValueCtx::default().record(
         "report",
-        [("code".into(), AbsVal::known("99"))],
+        [("code".into(), Slot::known("99"))],
     );
     assert!(eval_schema(&schema, &bad, None).ok());
 }

@@ -9,8 +9,8 @@
 //! are the same there.
 
 use conformance_lang::{
-    eq_field, eval_schema, joined, one_of, pred_eq, when, AbsVal, Atom, Fact, FindingKind,
-    GhostNs, Invariant, Schema, ValueCtx,
+    eq_field, eval_schema, joined, one_of, pred_eq, when, Atom, Fact, FindingKind, GhostNs,
+    Invariant, Partial, Schema, Slot, ValueCtx,
 };
 use solana_observe::{account_field, observe_account, path_field, Codec, Codecs};
 
@@ -53,9 +53,9 @@ fn expect_ns() -> GhostNs {
 /// photo, writes the expectation as a ghost. Unreadable → writes nothing.
 fn expect_amount(ctx: ValueCtx) -> ValueCtx {
     let read = |part: &str, member: &str| -> Option<u64> {
-        match ctx.values.get(part)? {
-            AbsVal::Whole(m) | AbsVal::Record(m) => match m.get(member)? {
-                AbsVal::Known(Atom::Str(s)) => s.parse().ok(),
+        match ctx.read(part) {
+            Slot::Present(Partial::Object(m)) => match m.read(member) {
+                Slot::Present(Partial::Scalar(Atom::Str(s))) => s.parse().ok(),
                 _ => None,
             },
             _ => None,

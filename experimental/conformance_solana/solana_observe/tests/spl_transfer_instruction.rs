@@ -2,7 +2,7 @@
 //! accounts `[source (w), destination (w), owner (signer)]`.
 
 use conformance_lang::{
-    eval_schema, nested, one_of, pred_eq, when, AbsVal, FindingKind, Schema, ValueCtx,
+    eval_schema, nested, one_of, pred_eq, when, FindingKind, Partial, Schema, Slot, ValueCtx,
 };
 use solana_observe::spl::{spl_token_account_schema, TOKEN_PROGRAM_ID};
 use solana_observe::{
@@ -83,17 +83,17 @@ fn photo(ix: &Instruction, photos: &[Option<ValueCtx>]) -> ValueCtx {
 #[test]
 fn transfer_photo_keys() {
     let ctx = photo(&transfer(true, 70), &[]);
-    assert_eq!(ctx.values["program_id"], AbsVal::known(TOKEN_PROGRAM_ID));
-    assert_eq!(ctx.values["data.discriminator"], AbsVal::known("3"));
-    assert_eq!(ctx.values["data.amount"], AbsVal::known("70"));
+    assert_eq!(ctx.read("program_id"), &Slot::known(TOKEN_PROGRAM_ID));
+    assert_eq!(ctx.read("data.discriminator"), &Slot::known("3"));
+    assert_eq!(ctx.read("data.amount"), &Slot::known("70"));
     let w = &ctx.wire["data.amount"];
     assert_eq!((w.pos, w.len), (Some(2), Some(8)));
-    let AbsVal::Record(owner) = &ctx.values["accounts.owner"] else {
-        panic!("{:?}", ctx.values["accounts.owner"]);
+    let Slot::Present(Partial::Object(owner)) = ctx.read("accounts.owner") else {
+        panic!("{:?}", ctx.read("accounts.owner"));
     };
-    assert_eq!(owner["pubkey"], AbsVal::known(bs58::encode([3u8; 32]).into_string()));
-    assert_eq!(owner["is_signer"], AbsVal::known("true"));
-    assert_eq!(owner["is_writable"], AbsVal::known("false"));
+    assert_eq!(owner.read("pubkey"), &Slot::known(bs58::encode([3u8; 32]).into_string()));
+    assert_eq!(owner.read("is_signer"), &Slot::known("true"));
+    assert_eq!(owner.read("is_writable"), &Slot::known("false"));
 }
 
 #[test]
@@ -133,8 +133,8 @@ fn empty_data_discriminator_absent() {
     let mut ix = transfer(false, 70);
     ix.data.clear();
     let ctx = photo(&ix, &[]);
-    assert_eq!(ctx.values["data.discriminator"], AbsVal::Absent);
-    assert!(!ctx.values.contains_key("data.amount"));
+    assert_eq!(ctx.read("data.discriminator"), &Slot::Absent);
+    assert!(!ctx.root.fields.contains_key("data.amount"));
     let report = eval_schema(&token_instruction_schema(), &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -146,7 +146,7 @@ fn missing_owner_account_fails_on_owner() {
     let mut ix = transfer(true, 70);
     ix.accounts.truncate(2);
     let ctx = photo(&ix, &[]);
-    assert_eq!(ctx.values["accounts.owner"], AbsVal::Absent);
+    assert_eq!(ctx.read("accounts.owner"), &Slot::Absent);
     let report = eval_schema(&token_instruction_schema(), &ctx, None);
     let fails: Vec<_> = report.fails().collect();
     assert_eq!(fails.len(), 1, "{}", report.fail_summary());
@@ -187,11 +187,11 @@ fn fake_source_account_fails_inside_instruction_photo() {
     };
 
     let real = photo(&transfer(true, 70), &[Some(token_account_photo(token_program()))]);
-    let AbsVal::Record(source) = &real.values["accounts.source"] else {
-        panic!("{:?}", real.values["accounts.source"]);
+    let Slot::Present(Partial::Object(source)) = real.read("accounts.source") else {
+        panic!("{:?}", real.read("accounts.source"));
     };
-    assert_eq!(source["amount"], AbsVal::known("100"));
-    assert_eq!(source["is_writable"], AbsVal::known("true"));
+    assert_eq!(source.read("amount"), &Slot::known("100"));
+    assert_eq!(source.read("is_writable"), &Slot::known("true"));
     let report = eval_schema(&schema, &real, None);
     assert!(report.ok(), "{}", report.fail_summary());
     assert!(report

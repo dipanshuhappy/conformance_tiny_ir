@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::absval::{AbsVal, ApplyErr, Photo, Score};
+use crate::absval::{ApplyErr, Object, Others, Partial, Photo, Score, Slot};
 
 /// Type-erased `Refine a`. Typed at the call: `refine(|x|)`.
 #[derive(Clone)]
 pub struct RefineFn {
-    apply: Arc<dyn Fn(&AbsVal) -> Score + Send + Sync>,
+    apply: Arc<dyn Fn(&Slot) -> Score + Send + Sync>,
 }
 
 impl RefineFn {
@@ -30,22 +30,22 @@ impl RefineFn {
         check: impl Fn(&A::Arg) -> Score + Send + Sync + 'static,
     ) -> Self {
         Self {
-            apply: Arc::new(move |val| A::apply(val, |x| check(x))),
+            apply: Arc::new(move |slot| A::apply(slot, |x| check(x))),
         }
     }
 
-    /// A refine that reads the label itself. Only for a rule that knows what
-    /// each label stands for — `length` needs only *how many* items a list has,
-    /// not what they are. Not for consumers: a refine that reads labels can
+    /// A refine that reads the slot itself. Only for a rule that knows what
+    /// each slot stands for — `length` needs only *how many* items a list has,
+    /// not what they are. Not for consumers: a refine that reads slots can
     /// break the two duties, so it stays in this crate.
-    pub(crate) fn on_label(check: impl Fn(&AbsVal) -> Score + Send + Sync + 'static) -> Self {
+    pub(crate) fn on_label(check: impl Fn(&Slot) -> Score + Send + Sync + 'static) -> Self {
         Self {
             apply: Arc::new(check),
         }
     }
 
-    pub fn run(&self, val: &AbsVal) -> Score {
-        (self.apply)(val)
+    pub fn run(&self, slot: &Slot) -> Score {
+        (self.apply)(slot)
     }
 }
 
@@ -321,59 +321,68 @@ pub enum Compose {
 
 /// Observed values of one state (after a transition, or a hand-built ctx).
 ///
-/// A missing key is **unobserved**, not Absent. Absent is an explicit fact —
-/// unless the state was seen `whole`: then nothing is unobserved, and a
-/// missing key is Absent.
+/// The root is an [`Object`]: on an observation (`Others::Unseen`), a missing
+/// key is `Slot::Unseen`; on a whole value (`Others::Absent`), a missing key is
+/// `Slot::Absent`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ValueCtx {
-    /// field name → abstract value
-    pub values: BTreeMap<String, AbsVal>,
+    pub root: Object,
     /// field name → observed wire geometry
     pub wire: BTreeMap<String, WireMeta>,
-    /// field name → literals this path has ruled out (`else` of `==` / `matches!`)
-    pub excluded: BTreeMap<String, BTreeSet<String>>,
-    /// The value itself was in hand: every name not in `values` is Absent.
-    pub whole: bool,
 }
 
 impl ValueCtx {
-    /// What is known of `field`. `None` is unobserved; a whole ctx has no such thing.
-    pub fn read(&self, field: &str) -> Option<&AbsVal> {
-        static ABSENT: AbsVal = AbsVal::Absent;
-        match self.values.get(field) {
-            None if self.whole => Some(&ABSENT),
-            seen => seen,
+    /// A whole photo: every missing key is `Slot::Absent`.
+    pub fn closed() -> Self {
+        Self {
+            root: Object::closed(),
+            wire: BTreeMap::new(),
         }
     }
 
-    /// One fact about `field`, as a photo value.
-    pub fn seen(self, field: &str, val: AbsVal) -> Self {
-        self.write_value(field, val)
+    /// What is known of `field`.
+    pub fn read(&self, field: &str) -> &Slot {
+        self.root.read(field)
     }
 
-    fn write_value(mut self, field: &str, val: AbsVal) -> Self {
-        self.excluded.remove(field);
-        self.values.insert(field.into(), val);
+    pub fn is_whole(&self) -> bool {
+        self.root.others == Others::Absent
+    }
+
+    /// One fact about `field`, as a photo slot.
+    pub fn seen(mut self, field: &str, slot: Slot) -> Self {
+        if slot.is_unseen_empty() && self.root.others == Others::Unseen {
+            self.root.fields.remove(field);
+        } else {
+            self.root.fields.insert(field.into(), slot);
+        }
         self
     }
 
     pub fn lit(self, field: &str, value: impl Into<String>) -> Self {
-        self.write_value(field, AbsVal::known(value))
+        self.seen(field, Slot::known(value))
+    }
+
+    pub fn num(self, field: &str, n: f64) -> Self {
+        self.seen(field, Slot::num(n))
     }
 
     pub fn absent(self, field: &str) -> Self {
-        self.write_value(field, AbsVal::Absent)
+        self.seen(field, Slot::Absent)
     }
 
     pub fn unknown(self, field: &str) -> Self {
-        self.write_value(field, AbsVal::Unknown)
+        self.seen(field, Slot::unknown())
     }
 
     /// Nothing is known of `field` any more: not its value, and not whether it
-    /// is there. `Unknown` would say it is there.
+    /// is there. `Present(Partial::Unseen)` would say it is there.
     pub fn forget(mut self, field: &str) -> Self {
-        self.values.remove(field);
-        self.excluded.remove(field);
+        if self.root.others == Others::Absent {
+            self.root.fields.insert(field.into(), Slot::unseen());
+        } else {
+            self.root.fields.remove(field);
+        }
         self
     }
 
@@ -381,23 +390,16 @@ impl ValueCtx {
         self.array_of(field, Vec::new())
     }
 
-    pub fn array_of(self, field: &str, xs: Vec<AbsVal>) -> Self {
-        self.write_value(field, AbsVal::Array(xs))
+    pub fn array_of(self, field: &str, xs: Vec<Slot>) -> Self {
+        self.seen(field, Slot::list(xs))
     }
 
     pub fn record(
         self,
         field: &str,
-        fields: impl IntoIterator<Item = (String, AbsVal)>,
+        fields: impl IntoIterator<Item = (String, Slot)>,
     ) -> Self {
-        self.write_value(field, AbsVal::Record(fields.into_iter().collect()))
-    }
-
-    pub fn one_of(self, field: &str, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.write_value(
-            field,
-            AbsVal::OneOf(values.into_iter().map(|s| s.into()).collect()),
-        )
+        self.seen(field, Slot::object(fields.into_iter().collect()))
     }
 
     pub fn with_wire(mut self, field: &str, pos: usize, len: usize) -> Self {
@@ -411,11 +413,31 @@ impl ValueCtx {
         self
     }
 
+    /// Rule out `lit` on `field` (`else` of `field == lit`). Lives inside the
+    /// slot's `Unseen` set — overwritten automatically by any later write.
     pub fn exclude(mut self, field: &str, lit: impl Into<String>) -> Self {
-        self.excluded
-            .entry(field.into())
-            .or_default()
-            .insert(lit.into());
+        let lit = lit.into();
+        match self.root.fields.get_mut(field) {
+            Some(Slot::Unseen(ex)) => {
+                ex.insert(lit);
+            }
+            Some(Slot::Present(Partial::Unseen(ex))) => {
+                ex.insert(lit);
+            }
+            Some(_) => {}
+            None => match self.root.others {
+                Others::Unseen => {
+                    let mut ex = BTreeSet::new();
+                    ex.insert(lit);
+                    self.root.fields.insert(field.into(), Slot::Unseen(ex));
+                }
+                Others::Absent => {}
+            },
+        }
         self
+    }
+
+    pub fn excluded(&self, field: &str) -> Option<&BTreeSet<String>> {
+        self.read(field).except()
     }
 }

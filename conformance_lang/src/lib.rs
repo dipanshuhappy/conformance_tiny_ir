@@ -19,7 +19,8 @@ pub mod step;
 mod unfold;
 
 pub use absval::{
-    fail, pass, undecidable, AbsVal, ApplyErr, Atom, Photo, PhotoArg, Score, Value,
+    fail, pass, undecidable, ApplyErr, Atom, Object, Others, Partial, Photo, PhotoArg, Score,
+    Slot, Value,
 };
 pub use check::{
     eval_rewrite, eval_rewrites, eval_schema, CheckReport, Finding, FindingKind, Skip,

@@ -4,7 +4,7 @@
 //! Golden first: the real market and its real vaults satisfy every law.
 //! Then planted bugs, one per law, each failing for its **named** reason.
 
-use conformance_lang::{eval_schema, AbsVal, CheckReport, FindingKind, ValueCtx};
+use conformance_lang::{eval_schema, CheckReport, FindingKind, Slot, ValueCtx};
 use serum_demo::{
     create_program_address, market_and_vaults, market_schema, market_vaults_schema, observe_market,
     offset, vault_signer_ns, SERUM_DEX_V1,
@@ -155,8 +155,8 @@ fn golden_vaults_pass_spl() {
 fn golden_market_and_vaults_agree_with_the_ghost() {
     let ctx = joined_photo(MARKET, COIN_VAULT, PC_VAULT);
     assert_eq!(
-        ctx.values.get(&vault_signer_ns().key("address")),
-        Some(&AbsVal::known(VAULT_SIGNER)),
+        ctx.read(&vault_signer_ns().key("address")),
+        &Slot::known(VAULT_SIGNER),
         "the step derived mainnet's vault signer"
     );
     let report = eval_schema(&market_vaults_schema(), &ctx, None);
@@ -284,7 +284,7 @@ fn planted_nonce_fails_vault_owner_ghost() {
 fn on_curve_nonce_leaves_owner_rules_open() {
     assert!(derives(1).is_none(), "nonce 1 is a curve point");
     let ctx = joined_photo(&nonce_market(1), COIN_VAULT, PC_VAULT);
-    assert!(!ctx.values.contains_key(&vault_signer_ns().key("address")));
+    assert!(!ctx.root.fields.contains_key(&vault_signer_ns().key("address")));
     let report = eval_schema(&market_vaults_schema(), &ctx, None);
     assert!(report.ok(), "{}", report.fail_summary());
     assert_eq!(undecided(&report), ["coin_vault.owner", "pc_vault.owner"]);

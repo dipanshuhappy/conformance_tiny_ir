@@ -3,7 +3,7 @@
 //! marker the same fields are Borsh — reading zero-copy bytes with the Borsh
 //! spec is the mis-decode the marker prevents.
 
-use conformance_lang::{eval_schema, AbsVal, Schema};
+use conformance_lang::{eval_schema, Schema, Slot};
 use serde_json::{json, Value};
 use solana_idl::{account_spec, Serialization};
 use solana_observe::observe_account;
@@ -104,9 +104,9 @@ fn bytemuck_offsets_vs_borsh_offsets() {
 fn bytemuck_spec_reads_zero_copy_bytes() {
     let zc = account_spec(&idl(), "Zc").unwrap();
     let ctx = observe_account(&zc.schema, &zc.codecs, &zc_bytes());
-    assert_eq!(ctx.values["a"], AbsVal::known("7"));
-    assert_eq!(ctx.values["b"], AbsVal::known("500"));
-    assert_eq!(ctx.values["c"], AbsVal::known("9"));
+    assert_eq!(ctx.read("a"), &Slot::known("7"));
+    assert_eq!(ctx.read("b"), &Slot::known("500"));
+    assert_eq!(ctx.read("c"), &Slot::known("9"));
     let report = eval_schema(&zc.schema, &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -118,10 +118,10 @@ fn bytemuck_spec_reads_zero_copy_bytes() {
 fn borsh_spec_misdecodes_bytemuck_bytes() {
     let bc = account_spec(&idl(), "Bc").unwrap();
     let ctx = observe_account(&bc.schema, &bc.codecs, &zc_bytes());
-    assert_eq!(ctx.values["a"], AbsVal::known("7"));
-    assert_eq!(ctx.values["b"], AbsVal::known((0xf4u64 << 56).to_string()));
-    assert_eq!(ctx.values["c"], AbsVal::known("1"));
-    assert_ne!(ctx.values["c"], AbsVal::known("9"));
+    assert_eq!(ctx.read("a"), &Slot::known("7"));
+    assert_eq!(ctx.read("b"), &Slot::known((0xf4u64 << 56).to_string()));
+    assert_eq!(ctx.read("c"), &Slot::known("1"));
+    assert_ne!(ctx.read("c"), &Slot::known("9"));
 }
 
 /// Nested `#[repr(C)]` struct aligns to its widest field; `u128` aligns to 8

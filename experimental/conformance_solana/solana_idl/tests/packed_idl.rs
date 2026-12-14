@@ -1,7 +1,7 @@
 //! B3: every field has a `Layout`, so `observe_packed` seats what the fixed
 //! camera cannot (`option` / `string` shift every later field).
 
-use conformance_lang::{eval_schema, AbsVal, ValueCtx};
+use conformance_lang::{eval_schema, Slot, ValueCtx};
 use serde_json::{json, Value};
 use solana_idl::account_spec;
 use solana_observe::{observe_account, observe_packed, Codec, Layout};
@@ -91,15 +91,15 @@ fn option_some_shifts_flag() {
     assert_eq!(geometry(&some, "count"), (41, 9));
     assert_eq!(geometry(&some, "flag"), (56, 1));
 
-    assert_eq!(none.values["count"], AbsVal::Absent);
-    assert_eq!(some.values["count"], AbsVal::known("42"));
+    assert_eq!(none.read("count"), &Slot::Absent);
+    assert_eq!(some.read("count"), &Slot::known("42"));
     for ctx in [&none, &some] {
         assert_eq!(
-            ctx.values["owner"],
-            AbsVal::known(bs58::encode([7u8; 32]).into_string())
+            ctx.read("owner"),
+            &Slot::known(bs58::encode([7u8; 32]).into_string())
         );
-        assert_eq!(ctx.values["memo"], AbsVal::known("hi"));
-        assert_eq!(ctx.values["flag"], AbsVal::known("true"));
+        assert_eq!(ctx.read("memo"), &Slot::known("hi"));
+        assert_eq!(ctx.read("flag"), &Slot::known("true"));
         let report = eval_schema(&spec.schema, ctx, None);
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
@@ -138,7 +138,7 @@ fn fixed_account_cameras_agree() {
     bytes.extend_from_slice(&9u64.to_le_bytes());
     let fixed = observe_account(&spec.schema, &spec.codecs, &bytes);
     let packed = observe_packed(&spec.codecs, &spec.layouts, &bytes);
-    assert_eq!(fixed.values, packed.values);
+    assert_eq!(fixed.root, packed.root);
     for name in ["discriminator", "owner", "balance"] {
         assert_eq!(geometry(&fixed, name), geometry(&packed, name), "{name}");
     }
@@ -162,8 +162,8 @@ fn unsupported_type_stops_layouts_not_the_schema() {
         &spec.layouts,
         &[6, 6, 6, 6, 6, 6, 6, 6, 1, 0, 0, 0, 0, 2],
     );
-    assert_eq!(ctx.values["a"], AbsVal::known("1"));
-    assert!(!ctx.values.contains_key("m"));
-    assert!(!ctx.values.contains_key("b"));
+    assert_eq!(ctx.read("a"), &Slot::known("1"));
+    assert!(!ctx.root.fields.contains_key("m"));
+    assert!(!ctx.root.fields.contains_key("b"));
     assert!(eval_schema(&spec.schema, &ctx, None).findings.is_empty());
 }

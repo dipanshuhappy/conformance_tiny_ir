@@ -60,8 +60,8 @@ pub fn open(fields: &[&str]) -> Verdict {
 
 /// A ghost's number, as the photo holds it. `None`: not a Known number.
 pub fn num(ctx: &ValueCtx, key: &str) -> Option<f64> {
-    match ctx.values.get(key)? {
-        tiny_ir::AbsVal::Known(tiny_ir::Atom::Num(n)) => Some(*n),
+    match ctx.read(key) {
+        tiny_ir::Slot::Present(tiny_ir::Partial::Scalar(tiny_ir::Atom::Num(n))) => Some(*n),
         _ => None,
     }
 }

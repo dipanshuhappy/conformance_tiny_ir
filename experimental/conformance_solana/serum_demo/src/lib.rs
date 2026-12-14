@@ -14,8 +14,8 @@
 //! - `market_vaults_schema` compares across the parts and against the ghost.
 
 use conformance_lang::{
-    defined, eq_field, is, joined, one_of, range, AbsVal, Atom, Fact, GhostNs, Kind, Range, Schema,
-    ValueCtx,
+    defined, eq_field, is, joined, one_of, range, Atom, Fact, GhostNs, Kind, Partial, Range,
+    Schema, Slot, ValueCtx,
 };
 use solana_observe::{account_field, observe_envelope, path_field, AccountEnvelope, Codec, Codecs};
 
@@ -176,9 +176,9 @@ pub fn create_program_address(seeds: &[&[u8]], program_id: &[u8]) -> Option<[u8;
 /// rules stay open. The step never guesses.
 pub fn vault_signer_step(ctx: ValueCtx) -> ValueCtx {
     let read = |member: &str| -> Option<&str> {
-        match ctx.values.get("market")? {
-            AbsVal::Whole(m) | AbsVal::Record(m) => match m.get(member)? {
-                AbsVal::Known(Atom::Str(s)) => Some(s.as_str()),
+        match ctx.read("market") {
+            Slot::Present(Partial::Object(m)) => match m.read(member) {
+                Slot::Present(Partial::Scalar(Atom::Str(s))) => Some(s.as_str()),
                 _ => None,
             },
             _ => None,

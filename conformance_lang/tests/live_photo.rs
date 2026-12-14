@@ -2,7 +2,7 @@
 //! `conformance_photo(&self)` — Observe of a value in hand — and
 //! `conformance_check(&self)`, the runtime half in one line.
 
-use conformance_lang::{AbsVal, FindingKind};
+use conformance_lang::{FindingKind, Others, Partial, Slot};
 use conformance_macros::Schema;
 
 #[derive(Schema)]
@@ -51,15 +51,15 @@ fn a_legal_value_checks_in_one_line() {
 #[test]
 fn the_photo_is_whole_and_each_field_has_its_kind() {
     let photo = order().conformance_photo();
-    assert!(photo.whole, "a live value is in hand: nothing is unobserved");
-    assert_eq!(photo.values.get("method"), Some(&AbsVal::known("card")));
-    assert_eq!(photo.values.get("amount"), Some(&AbsVal::num(12.5)));
-    assert_eq!(photo.values.get("paid"), Some(&AbsVal::bool(true)));
+    assert!(photo.is_whole(), "a live value is in hand: nothing is unobserved");
+    assert_eq!(photo.root.fields.get("method"), Some(&Slot::known("card")));
+    assert_eq!(photo.root.fields.get("amount"), Some(&Slot::num(12.5)));
+    assert_eq!(photo.root.fields.get("paid"), Some(&Slot::bool(true)));
     assert_eq!(
-        photo.values.get("tags"),
-        Some(&AbsVal::Array(vec![AbsVal::known("a"), AbsVal::known("b")]))
+        photo.root.fields.get("tags"),
+        Some(&Slot::list(vec![Slot::known("a"), Slot::known("b")]))
     );
-    assert_eq!(photo.values.get("opened"), Some(&AbsVal::Unknown), "there, not readable");
+    assert_eq!(photo.root.fields.get("opened"), Some(&Slot::unknown()), "there, not readable");
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn an_absent_option_is_absent_not_skipped() {
     o.contact = None;
     let report = o.conformance_check();
     assert!(report.ok(), "{:?}", report.findings);
-    assert_eq!(o.conformance_photo().values.get("card_number"), Some(&AbsVal::Absent));
+    assert_eq!(o.conformance_photo().root.fields.get("card_number"), Some(&Slot::Absent));
 }
 
 #[derive(Schema)]
@@ -114,8 +114,11 @@ fn a_nested_schema_struct_is_photographed_whole() {
         maybe: None,
     };
     let photo = doc.conformance_photo();
-    assert!(matches!(photo.values.get("receipt"), Some(AbsVal::Whole(_))));
-    assert_eq!(photo.values.get("maybe"), Some(&AbsVal::Absent));
+    assert!(matches!(
+        photo.root.fields.get("receipt"),
+        Some(Slot::Present(Partial::Object(o))) if o.others == Others::Absent
+    ));
+    assert_eq!(photo.root.fields.get("maybe"), Some(&Slot::Absent));
     let report = doc.conformance_check();
     let fails: Vec<&str> = report.fails().map(|f| f.field.as_str()).collect();
     assert_eq!(fails, ["receipt.code"], "{:?}", report.findings);
@@ -128,6 +131,44 @@ fn a_nested_schema_struct_is_photographed_whole() {
     assert!(ok.conformance_check().ok());
 }
 
+#[derive(Schema)]
+struct Checkout {
+    #[enum_("card", "upi", "wallet")]
+    #[unique]
+    methods: Vec<String>,
+    #[unique]
+    backups: Option<Vec<String>>,
+}
+
+#[test]
+fn unique_fails_a_known_duplicate_and_nothing_else() {
+    let ok = Checkout { methods: vec!["card".into(), "upi".into()], backups: None };
+    let report = ok.conformance_check();
+    assert!(report.ok(), "a missing optional list is not a duplicate: {:?}", report.findings);
+
+    let dup = Checkout {
+        methods: vec!["card".into(), "upi".into(), "card".into()],
+        backups: Some(vec!["upi".into(), "upi".into()]),
+    };
+    let report = dup.conformance_check();
+    let mut fails: Vec<&str> = report.fails().map(|f| f.field.as_str()).collect();
+    fails.sort();
+    assert_eq!(fails, ["backups", "methods"], "{:?}", report.findings);
+    assert!(
+        report.fails().all(|f| f.message.contains("unique") && f.message.contains("duplicates")),
+        "failed for the named reason: {:?}",
+        report.findings
+    );
+
+    // an item that is there but not read might be the duplicate: undecided, not failed
+    let photo = ok
+        .conformance_photo()
+        .seen("methods", Slot::list(vec![Slot::known("card"), Slot::unknown()]));
+    let report = conformance_lang::eval_schema(&Checkout::conformance_schema(), &photo, None);
+    assert_eq!(report.fails().count(), 0, "{:?}", report.findings);
+    assert!(report.findings.iter().any(|f| f.kind == FindingKind::Undecidable && f.field == "methods"));
+}
+
 #[test]
 fn integers_are_numbers_too() {
     #[derive(Schema)]
@@ -136,6 +177,6 @@ fn integers_are_numbers_too() {
         big: i64,
     }
     let photo = Count { n: 3, big: -7 }.conformance_photo();
-    assert_eq!(photo.values.get("n"), Some(&AbsVal::num(3.0)));
-    assert_eq!(photo.values.get("big"), Some(&AbsVal::num(-7.0)));
+    assert_eq!(photo.root.fields.get("n"), Some(&Slot::num(3.0)));
+    assert_eq!(photo.root.fields.get("big"), Some(&Slot::num(-7.0)));
 }

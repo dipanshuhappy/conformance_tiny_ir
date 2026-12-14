@@ -22,7 +22,7 @@ use solana_litesvm::{close_resurrection_ns, observe_trace, Trace, RESURRECTED_AF
 use solana_observe::{observe_account, path_field, Codec, Codecs, Layout};
 use solana_transaction::Transaction;
 use solana_transaction_error::TransactionError;
-use tiny_ir::{eval_schema, one_of, AbsVal, CheckReport, FindingKind, Schema, ValueCtx};
+use tiny_ir::{eval_schema, one_of, CheckReport, FindingKind, Partial, Schema, Slot, ValueCtx};
 
 fn fail_fields(label: &str, report: &CheckReport) -> Vec<String> {
     for f in report.fails() {
@@ -67,7 +67,7 @@ fn trace(world: &mut World, txs: Vec<Transaction>) -> Trace {
 fn accepted(t: &Trace) -> Vec<bool> {
     t.steps
         .iter()
-        .map(|s| s.values.contains_key("post"))
+        .map(|s| s.root.fields.contains_key("post"))
         .collect()
 }
 
@@ -77,11 +77,11 @@ fn init_tx(world: &mut World, coin_lot: u64, pc_lot: u64) -> Transaction {
     world.tx(data, accounts, &[])
 }
 
-/// `ctx.values[name]` as its own photo (a part of a step).
+/// `ctx.read(name)` as its own photo (a part of a step).
 fn part(step: &ValueCtx, name: &str) -> ValueCtx {
-    match step.values.get(name) {
-        Some(AbsVal::Record(m)) | Some(AbsVal::Whole(m)) => ValueCtx {
-            values: m.clone(),
+    match step.read(name) {
+        Slot::Present(Partial::Object(obj)) => ValueCtx {
+            root: obj.clone(),
             ..ValueCtx::default()
         },
         other => panic!("no part {name}: {other:?}"),
@@ -103,8 +103,8 @@ fn elf_refuses_reinit_over_an_initialized_market() {
 
     let summary = reinit_fold(&t);
     assert_eq!(
-        summary.values.get(&reinit_ns().key(REINIT_ACCEPTED)),
-        Some(&AbsVal::known("false"))
+        summary.read(&reinit_ns().key(REINIT_ACCEPTED)),
+        &Slot::known("false")
     );
     let report = eval_schema(&reinit_schema(), &summary, None);
     assert!(report.ok() && report.findings.is_empty(), "{report:?}");
@@ -272,7 +272,7 @@ fn close_resurrection_never_arises_on_serum() {
     let t = trace(&mut world, txs);
     assert_eq!(accepted(&t), [true, true, true]);
     let key = close_resurrection_ns().key(RESURRECTED_AFTER_CLOSE);
-    assert!(!t.summary.values.contains_key(&key));
+    assert!(!t.summary.root.fields.contains_key(&key));
     let rule = Schema {
         name: "no resurrection".into(),
         width: None,
@@ -287,8 +287,8 @@ fn close_resurrection_never_arises_on_serum() {
 
 // ------------------------------------------------------ (d) after a close
 
-fn ghost<'a>(summary: &'a ValueCtx, member: &str) -> Option<&'a AbsVal> {
-    summary.values.get(&after_close_ns().key(member))
+fn ghost<'a>(summary: &'a ValueCtx, member: &str) -> Option<&'a Slot> {
+    summary.root.fields.get(&after_close_ns().key(member))
 }
 
 /// Region-2 finding. The listing says deprecated from step 2 on; the program
@@ -316,8 +316,8 @@ fn elf_takes_new_orders_after_the_listing_says_deprecated() {
     assert_eq!(accepted(&t), [true, true, true, true]);
     let (pre, post) = (part(&t.steps[2], "pre"), part(&t.steps[2], "post"));
     assert_ne!(
-        pre.values.get("pc_deposits_total"),
-        post.values.get("pc_deposits_total"),
+        pre.read("pc_deposits_total"),
+        post.read("pc_deposits_total"),
         "the order after the marker moved the market"
     );
 
@@ -337,11 +337,11 @@ fn elf_takes_new_orders_after_the_listing_says_deprecated() {
     let summary = after_close_fold(&t, Marker::ListedFrom(2));
     assert_eq!(
         ghost(&summary, MOVED_AFTER_CLOSE),
-        Some(&AbsVal::known("true"))
+        Some(&Slot::known("true"))
     );
     assert_eq!(
         ghost(&summary, EXIT_REFUSED_AFTER_CLOSE),
-        Some(&AbsVal::known("false"))
+        Some(&Slot::known("false"))
     );
     assert_eq!(
         fail_fields(
@@ -390,11 +390,11 @@ fn elf_disable_closes_the_market_and_its_exits() {
     let summary = after_close_fold(&t, Marker::Disabled);
     assert_eq!(
         ghost(&summary, MOVED_AFTER_CLOSE),
-        Some(&AbsVal::known("false"))
+        Some(&Slot::known("false"))
     );
     assert_eq!(
         ghost(&summary, EXIT_REFUSED_AFTER_CLOSE),
-        Some(&AbsVal::known("true"))
+        Some(&Slot::known("true"))
     );
     assert!(eval_schema(&no_move_after_close_schema(), &summary, None).ok());
     assert_eq!(
@@ -435,7 +435,7 @@ fn no_marker_leaves_the_after_close_laws_open() {
     let txs = vec![init_tx(&mut world, 100, 10)];
     let t = trace(&mut world, txs);
     let summary = after_close_fold(&t, Marker::Disabled);
-    assert!(summary.values.is_empty());
+    assert!(summary.root.fields.is_empty());
     for schema in [no_move_after_close_schema(), exit_open_after_close_schema()] {
         let report = eval_schema(&schema, &summary, None);
         assert!(report.ok());

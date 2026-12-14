@@ -1,7 +1,7 @@
 //! Token-2022 `Account`: 165-byte base, `account_type` at byte 165, TLV
 //! extensions from byte 166 (`u16` LE type, `u16` LE length, data).
 
-use conformance_lang::{defined, eval_schema, AbsVal, FindingKind};
+use conformance_lang::{defined, eval_schema, FindingKind, Slot};
 use solana_observe::spl::{
     observe_token2022, observe_token2022_account, token2022_account_schema, ACCOUNT_LEN,
 };
@@ -33,11 +33,11 @@ fn account(entries: &[Vec<u8>]) -> Vec<u8> {
     b
 }
 
-fn record(pairs: &[(&str, &str)]) -> AbsVal {
-    AbsVal::Record(
+fn record(pairs: &[(&str, &str)]) -> Slot {
+    Slot::object(
         pairs
             .iter()
-            .map(|(k, v)| (k.to_string(), AbsVal::known(*v)))
+            .map(|(k, v)| (k.to_string(), Slot::known(*v)))
             .collect(),
     )
 }
@@ -51,18 +51,18 @@ fn geometry(ctx: &conformance_lang::ValueCtx, name: &str) -> (usize, usize) {
 fn immutable_owner_and_memo_transfer_observed() {
     let bytes = account(&[tlv(7, &[]), tlv(8, &[1])]);
     let ctx = observe_token2022_account(&bytes);
-    assert_eq!(ctx.values["amount"], AbsVal::known("100"));
-    assert_eq!(ctx.values["account_type"], AbsVal::known("2"));
-    assert_eq!(ctx.values["immutable_owner"], record(&[]));
+    assert_eq!(ctx.read("amount"), &Slot::known("100"));
+    assert_eq!(ctx.read("account_type"), &Slot::known("2"));
+    assert_eq!(ctx.read("immutable_owner"), &record(&[]));
     assert_eq!(
-        ctx.values["memo_transfer"],
-        record(&[("require_incoming_transfer_memos", "true")])
+        ctx.read("memo_transfer"),
+        &record(&[("require_incoming_transfer_memos", "true")])
     );
     // TLV starts at byte 166 → pos 167. ImmutableOwner = 4 + 0; MemoTransfer = 4 + 1.
     assert_eq!(geometry(&ctx, "immutable_owner"), (167, 4));
     assert_eq!(geometry(&ctx, "memo_transfer"), (171, 5));
     // The walk finished and never met TransferFeeAmount: Absent.
-    assert_eq!(ctx.values["transfer_fee_amount"], AbsVal::Absent);
+    assert_eq!(ctx.read("transfer_fee_amount"), &Slot::Absent);
 
     let (schema, _) = token2022_account_schema();
     assert_eq!(schema.width, None);
@@ -75,8 +75,8 @@ fn transfer_fee_amount_decoded() {
     let bytes = account(&[tlv(2, &55u64.to_le_bytes())]);
     let ctx = observe_token2022_account(&bytes);
     assert_eq!(
-        ctx.values["transfer_fee_amount"],
-        record(&[("withheld_amount", "55")])
+        ctx.read("transfer_fee_amount"),
+        &record(&[("withheld_amount", "55")])
     );
     assert_eq!(geometry(&ctx, "transfer_fee_amount"), (167, 12));
 }
@@ -85,8 +85,8 @@ fn transfer_fee_amount_decoded() {
 #[test]
 fn no_extensions_account_passes() {
     let ctx = observe_token2022_account(&base());
-    assert_eq!(ctx.values["account_type"], AbsVal::Absent);
-    assert_eq!(ctx.values["immutable_owner"], AbsVal::Absent);
+    assert_eq!(ctx.read("account_type"), &Slot::Absent);
+    assert_eq!(ctx.read("immutable_owner"), &Slot::Absent);
     let (schema, _) = token2022_account_schema();
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.ok(), "{}", report.fail_summary());
@@ -112,14 +112,14 @@ fn mint_account_type_fails_on_account_type() {
 fn unknown_extension_is_unknown_not_fail() {
     let bytes = account(&[tlv(99, &[0xaa, 0xbb]), tlv(7, &[])]);
     let ctx = observe_token2022_account(&bytes);
-    assert_eq!(ctx.values["tlv.99"], AbsVal::Unknown);
+    assert_eq!(ctx.read("tlv.99"), &Slot::unknown());
     assert_eq!(geometry(&ctx, "tlv.99"), (167, 6));
     assert_eq!(geometry(&ctx, "immutable_owner"), (173, 4));
 
     let (mut schema, codecs) = token2022_account_schema();
     schema.fields.push(tag_field("mystery", "99", vec![defined()]));
     let ctx = observe_token2022(&schema, &codecs, &bytes);
-    assert_eq!(ctx.values["mystery"], AbsVal::Unknown);
+    assert_eq!(ctx.read("mystery"), &Slot::unknown());
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.ok(), "{}", report.fail_summary());
     assert!(report
@@ -137,10 +137,10 @@ fn tlv_past_end_is_absent_and_later_unobserved() {
     bytes.extend_from_slice(&5u16.to_le_bytes());
     bytes.push(1);
     let ctx = observe_token2022_account(&bytes);
-    assert_eq!(ctx.values["immutable_owner"], record(&[]));
-    assert_eq!(ctx.values["memo_transfer"], AbsVal::Absent);
+    assert_eq!(ctx.read("immutable_owner"), &record(&[]));
+    assert_eq!(ctx.read("memo_transfer"), &Slot::Absent);
     assert!(!ctx.wire.contains_key("memo_transfer"));
-    assert!(!ctx.values.contains_key("transfer_fee_amount"));
+    assert!(!ctx.root.fields.contains_key("transfer_fee_amount"));
     let (schema, _) = token2022_account_schema();
     assert!(eval_schema(&schema, &ctx, None).ok());
 }
@@ -152,9 +152,9 @@ fn uninitialized_type_ends_walk() {
     bytes.extend_from_slice(&[0u8; 8]);
     let ctx = observe_token2022_account(&bytes);
     assert_eq!(
-        ctx.values["memo_transfer"],
-        record(&[("require_incoming_transfer_memos", "false")])
+        ctx.read("memo_transfer"),
+        &record(&[("require_incoming_transfer_memos", "false")])
     );
-    assert_eq!(ctx.values["immutable_owner"], AbsVal::Absent);
-    assert!(!ctx.values.keys().any(|k| k.starts_with("tlv.")));
+    assert_eq!(ctx.read("immutable_owner"), &Slot::Absent);
+    assert!(!ctx.root.fields.keys().any(|k| k.starts_with("tlv.")));
 }

@@ -1,7 +1,7 @@
 use conformance_lang::{
     defined, eval_rewrite, eval_schema, eval_unfold, eval_unfold_named, msg_toy_schema, nested,
-    one_of, or_absent, pred_eq, pred_in, pred_not, rewrite, unfold, when, AbsVal, Fact, Field,
-    FindingKind, Locator, Predicate, Schema, ValueCtx,
+    one_of, or_absent, pred_eq, pred_in, pred_not, rewrite, unfold, when, Fact, Field,
+    FindingKind, Locator, Predicate, Schema, Slot, ValueCtx,
 };
 
 fn reporting_schema() -> Schema {
@@ -36,6 +36,48 @@ fn reporting_schema() -> Schema {
         ],
         rest: None,
         rewrites: vec![],
+    }
+}
+
+/// A test that names several values splits the path: one path per value, and
+/// every photo holds one value — never "one of these". The hi path is the
+/// illegal one, and it is found as itself.
+#[test]
+fn a_test_with_several_values_is_one_path_per_value() {
+    let by_or = r#"
+        fn f(mut m: Msg) -> Msg {
+            if m.kind == "hi" || m.kind == "bye" {
+                m.name = None;
+                return m;
+            }
+            m
+        }
+    "#;
+    let by_match = r#"
+        fn f(mut m: Msg) -> Msg {
+            match m.kind.as_str() {
+                "hi" | "bye" => { m.name = None; }
+                _ => {}
+            }
+            m
+        }
+    "#;
+    for src in [by_or, by_match] {
+        let obs = unfold(&msg_toy_schema(), src).unwrap();
+        let kinds: Vec<_> = obs
+            .iter()
+            .filter(|o| o.ctx.root.fields.get("name") == Some(&Slot::Absent))
+            .map(|o| o.ctx.root.fields.get("kind").cloned())
+            .collect();
+        assert!(kinds.contains(&Some(Slot::known("hi"))), "a hi path: {kinds:?}");
+        assert!(kinds.contains(&Some(Slot::known("bye"))), "a bye path: {kinds:?}");
+        assert_eq!(kinds.len(), 2, "one path per value, no packed photo: {kinds:?}");
+
+        let report = eval_unfold(&msg_toy_schema(), src).unwrap();
+        let fails: Vec<_> = report.fails().collect();
+        assert_eq!(fails.len(), 1, "only the hi path is illegal: {:?}", report.findings);
+        assert_eq!(fails[0].field, "name");
+        assert!(fails[0].message.contains("defined"), "{}", fails[0].message);
     }
 }
 
@@ -101,11 +143,10 @@ fn else_do_m_name_none_passes() {
         .iter()
         .find(|o| o.label.contains("else"))
         .expect("else path");
-    assert_eq!(else_arm.ctx.values.get("name"), Some(&AbsVal::Absent));
+    assert_eq!(else_arm.ctx.root.fields.get("name"), Some(&Slot::Absent));
     assert!(else_arm
         .ctx
-        .excluded
-        .get("kind")
+        .excluded("kind")
         .map(|s| s.contains("hi"))
         .unwrap_or(false));
 
@@ -140,10 +181,10 @@ fn follow_do_m_that_writes_hi_and_none_fails() {
         .find(|o| o.label.contains("else"))
         .expect("else path");
     assert_eq!(
-        else_arm.ctx.values.get("kind"),
-        Some(&AbsVal::Known("hi".into()))
+        else_arm.ctx.root.fields.get("kind"),
+        Some(&Slot::known("hi"))
     );
-    assert_eq!(else_arm.ctx.values.get("name"), Some(&AbsVal::Absent));
+    assert_eq!(else_arm.ctx.root.fields.get("name"), Some(&Slot::Absent));
     let report = eval_schema(&schema, &else_arm.ctx, Some(&else_arm.label));
     assert!(
         report.fails().any(|f| f.field == "name"),
@@ -186,8 +227,8 @@ fn matches_else_excludes() {
     "#;
     let obs = unfold(&msg_toy_schema(), src).unwrap();
     let else_arm = obs.iter().find(|o| o.label.contains("else")).expect("else");
-    assert!(else_arm.ctx.excluded.get("kind").unwrap().contains("hi"));
-    assert!(else_arm.ctx.excluded.get("kind").unwrap().contains("bye"));
+    assert!(else_arm.ctx.excluded("kind").unwrap().contains("hi"));
+    assert!(else_arm.ctx.excluded("kind").unwrap().contains("bye"));
 }
 
 #[test]
@@ -384,21 +425,19 @@ struct Remap {
 fn rewrite_eval_is_pre_and_write() {
     let schema = remap_schema();
     let rw = &schema.rewrites[0];
-    let pre = ValueCtx::default()
-        .exclude("version", "2.3.1")
-        .one_of("cancel", ["09", "10"]);
-    assert!(!eval_rewrite(&schema, rw, &pre, &Fact::Lit("07".into()), Some("remap")).ok());
-    assert!(eval_rewrite(&schema, rw, &pre, &Fact::Lit("06".into()), Some("remap")).ok());
-    let on_231 = ValueCtx::default()
-        .lit("version", "2.3.1")
-        .one_of("cancel", ["09", "10"]);
-    assert!(eval_rewrite(&schema, rw, &on_231, &Fact::Lit("07".into()), None).ok());
+    for cancel in ["09", "10"] {
+        let pre = ValueCtx::default().exclude("version", "2.3.1").lit("cancel", cancel);
+        assert!(!eval_rewrite(&schema, rw, &pre, &Fact::Lit("07".into()), Some("remap")).ok());
+        assert!(eval_rewrite(&schema, rw, &pre, &Fact::Lit("06".into()), Some("remap")).ok());
+        let on_231 = ValueCtx::default().lit("version", "2.3.1").lit("cancel", cancel);
+        assert!(eval_rewrite(&schema, rw, &on_231, &Fact::Lit("07".into()), None).ok());
+    }
 }
 
-/// A rewrite's P reads `pre` the same way a `when` does: each path of a
-/// multi-valued photo. Writing a name on the bye path is the illegal write.
+/// A rewrite's P reads `pre` the same way a `when` does. Writing a name on
+/// the bye path is the illegal write; on the hi path it is not.
 #[test]
-fn rewrite_not_predicate_reads_each_path_of_pre() {
+fn rewrite_not_predicate_reads_pre() {
     let rw = rewrite("name", pred_not(pred_eq("kind", "hi")), conformance_lang::absent());
     let schema = Schema {
         name: "Msg".into(),
@@ -407,12 +446,12 @@ fn rewrite_not_predicate_reads_each_path_of_pre() {
         rest: None,
         rewrites: vec![rw.clone()],
     };
-    let pre = ValueCtx::default().one_of("kind", ["hi", "bye"]);
+    let pre = ValueCtx::default().lit("kind", "bye");
     let report = eval_rewrite(&schema, &rw, &pre, &Fact::Lit("Ada".into()), None);
     let fail = report.fails().next().expect("the bye path writes a name");
     assert!(fail.message.contains("absent"), "{}", fail.message);
     assert!(eval_rewrite(&schema, &rw, &pre, &Fact::Absent, None).ok());
-    let only_hi = ValueCtx::default().one_of("kind", ["hi"]);
+    let only_hi = ValueCtx::default().lit("kind", "hi");
     assert!(eval_rewrite(&schema, &rw, &only_hi, &Fact::Lit("Ada".into()), None)
         .findings
         .is_empty());

@@ -252,7 +252,7 @@ fn user(rule: &str) -> String {
     format!(r#"{{"name":"User","fields":[{{"name":"x","locator":{{"path":"x"}},"invariants":[{rule}]}}]}}"#)
 }
 
-fn answer(rule: &str, photo: conformance_lang::AbsVal) -> &'static str {
+fn answer(rule: &str, photo: conformance_lang::Slot) -> &'static str {
     let schema = built(&user(rule)).unwrap();
     let report = eval_schema(&schema, &ValueCtx::default().seen("x", photo), None);
     if report.fails().next().is_some() {
@@ -268,11 +268,11 @@ fn answer(rule: &str, photo: conformance_lang::AbsVal) -> &'static str {
 /// refine, as it does for `matches`.
 #[test]
 fn data_words_are_written_as_json_and_built_here() {
-    use conformance_lang::AbsVal as V;
+    use conformance_lang::Slot as V;
     assert_eq!(answer(r#"{"is":"number"}"#, V::num(5.0)), "pass");
     assert_eq!(answer(r#"{"is":"number"}"#, V::known("5")), "fail");
     assert_eq!(answer(r#"{"is":"integer"}"#, V::num(5.5)), "fail");
-    assert_eq!(answer(r#"{"is":"null"}"#, V::Known(conformance_lang::Atom::Null)), "pass");
+    assert_eq!(answer(r#"{"is":"null"}"#, V::null()), "pass");
     assert_eq!(answer(r#"{"in":[5,"a",true,null]}"#, V::bool(true)), "pass");
     assert_eq!(answer(r#"{"in":[5,"a",true,null]}"#, V::known("5")), "fail");
     assert_eq!(answer(r#"{"range":{"ge":18,"lt":100}}"#, V::num(18.0)), "pass");
@@ -280,12 +280,12 @@ fn data_words_are_written_as_json_and_built_here() {
     assert_eq!(answer(r#"{"multipleOf":5}"#, V::num(15.0)), "pass");
     assert_eq!(answer(r#"{"length":{"min":2}}"#, V::known("a")), "fail");
     assert_eq!(answer(r#"{"length":{"max":2}}"#, V::known("ab")), "pass");
-    assert_eq!(answer(r#"{"each":{"is":"string"}}"#, V::Array(vec![V::known("a"), V::num(1.0)])), "fail");
-    assert_eq!(answer(r#"{"any":[{"is":"string"},{"is":"null"}]}"#, V::Known(conformance_lang::Atom::Null)), "pass");
-    assert_eq!(answer(r#"{"each":{"is":"string"}}"#, V::Unknown), "cannot tell");
+    assert_eq!(answer(r#"{"each":{"is":"string"}}"#, V::list(vec![V::known("a"), V::num(1.0)])), "fail");
+    assert_eq!(answer(r#"{"any":[{"is":"string"},{"is":"null"}]}"#, V::null()), "pass");
+    assert_eq!(answer(r#"{"each":{"is":"string"}}"#, V::unknown()), "cannot tell");
     let price = r#"{"all":[{"item":[0,{"is":"string"}]},{"item":[1,{"is":"number"}]}]}"#;
-    assert_eq!(answer(price, V::Array(vec![V::known("INR"), V::num(100.0)])), "pass");
-    assert_eq!(answer(price, V::Array(vec![V::num(100.0), V::known("INR")])), "fail");
+    assert_eq!(answer(price, V::list(vec![V::known("INR"), V::num(100.0)])), "pass");
+    assert_eq!(answer(price, V::list(vec![V::num(100.0), V::known("INR")])), "fail");
 }
 
 /// `rest` is written on the schema, beside its fields.
@@ -293,14 +293,16 @@ fn data_words_are_written_as_json_and_built_here() {
 fn rest_is_written_on_the_schema() {
     let strict = r#"{"name":"User","fields":[{"name":"name","locator":{"path":"name"},"invariants":[{"is":"string"}]}],"rest":["absent"]}"#;
     let schema = built(strict).unwrap();
-    let whole = |members: &[(&str, conformance_lang::AbsVal)]| ValueCtx {
-        values: members.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        whole: true,
+    let whole = |members: &[(&str, conformance_lang::Slot)]| ValueCtx {
+        root: conformance_lang::Object::with_fields(
+            members.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            conformance_lang::Others::Absent,
+        ),
         ..ValueCtx::default()
     };
-    let ada = ("name", conformance_lang::AbsVal::known("Ada"));
+    let ada = ("name", conformance_lang::Slot::known("Ada"));
     assert!(eval_schema(&schema, &whole(std::slice::from_ref(&ada)), None).findings.is_empty());
-    let report = eval_schema(&schema, &whole(&[ada, ("age", conformance_lang::AbsVal::num(5.0))]), None);
+    let report = eval_schema(&schema, &whole(&[ada, ("age", conformance_lang::Slot::num(5.0))]), None);
     assert_eq!(report.fails().map(|f| f.field.as_str()).collect::<Vec<_>>(), ["age"]);
     // a schema written before `rest` existed still reads: no `rest` is "other names are free"
     assert!(built(&user(r#"{"is":"string"}"#)).unwrap().rest.is_none());
@@ -334,14 +336,14 @@ fn a_rule_is_named_in_defs_and_used_by_name() {
       "fields": [ {"name":"x","locator":{"path":"x"},"invariants":[{"use":"Tree"}]} ]
     }"#;
     let schema = built(tree).unwrap();
-    let tree_of = |json: &str| -> conformance_lang::AbsVal {
-        fn abs(v: serde_json::Value) -> conformance_lang::AbsVal {
-            use conformance_lang::AbsVal as V;
+    let tree_of = |json: &str| -> conformance_lang::Slot {
+        fn abs(v: serde_json::Value) -> conformance_lang::Slot {
+            use conformance_lang::Slot as V;
             match v {
                 serde_json::Value::Number(n) => V::num(n.as_f64().unwrap()),
                 serde_json::Value::String(s) => V::known(s),
-                serde_json::Value::Array(xs) => V::Array(xs.into_iter().map(abs).collect()),
-                serde_json::Value::Object(m) => V::Whole(m.into_iter().map(|(k, v)| (k, abs(v))).collect()),
+                serde_json::Value::Array(xs) => V::list(xs.into_iter().map(abs).collect()),
+                serde_json::Value::Object(m) => V::whole(m.into_iter().map(|(k, v)| (k, abs(v))).collect()),
                 other => panic!("not in this test: {other}"),
             }
         }
@@ -358,13 +360,13 @@ fn a_rule_is_named_in_defs_and_used_by_name() {
 
 #[test]
 fn one_and_each_from_are_written_as_json() {
-    use conformance_lang::AbsVal as V;
+    use conformance_lang::Slot as V;
     let one = r#"{"one":[{"is":"string"},{"in":["a",5]}]}"#;
     assert_eq!(answer(one, V::known("b")), "pass");
     assert_eq!(answer(one, V::known("a")), "fail");
     assert_eq!(answer(one, V::bool(true)), "fail");
     let eq = r#"{"eqField":"kind"}"#;
-    let pair = |x: conformance_lang::AbsVal, k: conformance_lang::AbsVal| {
+    let pair = |x: conformance_lang::Slot, k: conformance_lang::Slot| {
         let schema = built(&format!(
             r#"{{"name":"User","fields":[{{"name":"x","locator":{{"path":"x"}},"invariants":[{eq}]}},{{"name":"kind","locator":{{"path":"kind"}},"invariants":[]}}]}}"#
         ))
@@ -375,9 +377,9 @@ fn one_and_each_from_are_written_as_json() {
     };
     assert_eq!(pair(V::known("a"), V::known("a")), "pass");
     assert_eq!(pair(V::known("a"), V::known("b")), "fail");
-    assert_eq!(pair(V::known("a"), V::Unknown), "cannot tell");
+    assert_eq!(pair(V::known("a"), V::unknown()), "cannot tell");
     let le = r#"{"leField":"kind"}"#;
-    let ordered = |x: conformance_lang::AbsVal, k: conformance_lang::AbsVal| {
+    let ordered = |x: conformance_lang::Slot, k: conformance_lang::Slot| {
         let schema = built(&format!(
             r#"{{"name":"User","fields":[{{"name":"x","locator":{{"path":"x"}},"invariants":[{le}]}},{{"name":"kind","locator":{{"path":"kind"}},"invariants":[]}}]}}"#
         ))
@@ -389,8 +391,8 @@ fn one_and_each_from_are_written_as_json() {
     assert_eq!(ordered(V::num(2.0), V::num(3.0)), "pass");
     assert_eq!(ordered(V::num(4.0), V::num(3.0)), "fail");
     let tail = r#"{"eachFrom":[1,{"is":"number"}]}"#;
-    assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::num(1.0)])), "pass");
-    assert_eq!(answer(tail, V::Array(vec![V::known("a"), V::known("b")])), "fail");
+    assert_eq!(answer(tail, V::list(vec![V::known("a"), V::num(1.0)])), "pass");
+    assert_eq!(answer(tail, V::list(vec![V::known("a"), V::known("b")])), "fail");
 }
 
 /// One alias, one body. The same body twice is the same rule (harmless); two

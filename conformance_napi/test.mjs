@@ -124,7 +124,7 @@ test('Unknown is listed out of the value tree, and is not Fail', () => {
   const c = new Conformance(AUTH, ['eci'])
   const r = c.eval(photo({}, ['eci']), { eci })
   assert.deepEqual(kinds(r), ['undecidable'])
-  assert.match(r.findings[0].message, /Unknown/)
+  assert.match(r.findings[0].message, /unseen/)
 })
 
 test('a record with a key literally named "unknown" is still a record', () => {

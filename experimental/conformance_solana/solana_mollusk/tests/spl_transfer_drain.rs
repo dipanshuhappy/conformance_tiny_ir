@@ -7,7 +7,7 @@
 //! Eval, no verdict in the camera.
 
 use conformance_lang::{
-    eq_field, eval_schema, AbsVal, Atom, Fact, FindingKind, GhostNs, Schema, ValueCtx,
+    eq_field, eval_schema, Atom, Fact, FindingKind, GhostNs, Partial, Schema, Slot, ValueCtx,
 };
 use mollusk_svm::Mollusk;
 use mollusk_svm_programs_token::token;
@@ -97,9 +97,9 @@ fn expect_ns() -> GhostNs {
 /// photo, writes the expectation as a ghost. Unreadable → writes nothing.
 fn expect_amount(ctx: ValueCtx) -> ValueCtx {
     let read = |part: &str, member: &str| -> Option<u64> {
-        match ctx.values.get(part)? {
-            AbsVal::Whole(m) | AbsVal::Record(m) => match m.get(member)? {
-                AbsVal::Known(Atom::Str(s)) => s.parse().ok(),
+        match ctx.read(part) {
+            Slot::Present(Partial::Object(m)) => match m.read(member) {
+                Slot::Present(Partial::Scalar(Atom::Str(s))) => s.parse().ok(),
                 _ => None,
             },
             _ => None,
@@ -144,9 +144,9 @@ fn run(ix: &Instruction) -> ValueCtx {
     .expect("three parts, three names")
 }
 
-fn member<'a>(ctx: &'a ValueCtx, part: &str, name: &str) -> Option<&'a AbsVal> {
-    match ctx.values.get(part)? {
-        AbsVal::Whole(m) | AbsVal::Record(m) => m.get(name),
+fn member<'a>(ctx: &'a ValueCtx, part: &str, name: &str) -> Option<&'a Slot> {
+    match ctx.read(part) {
+        Slot::Present(Partial::Object(m)) => m.fields.get(name),
         _ => None,
     }
 }
@@ -175,17 +175,20 @@ fn a_real_transfer_drains_exactly() {
     let ctx = expect_amount(run(&transfer(50, true)));
     assert_eq!(
         member(&ctx, "post", "amount"),
-        Some(&AbsVal::known("950")),
+        Some(&Slot::known("950")),
         "the program really ran"
     );
     assert_eq!(
-        ctx.values.get(&expect_ns().key("amount")),
-        Some(&AbsVal::known("950")),
+        ctx.read(&expect_ns().key("amount")),
+        &Slot::known("950"),
         "the step wrote the expectation"
     );
     // The frozen-owner rule saw two Known owners, and they are equal.
     let owner = member(&ctx, "post", "owner");
-    assert!(matches!(owner, Some(AbsVal::Known(_))), "{owner:?}");
+    assert!(
+        matches!(owner, Some(Slot::Present(Partial::Scalar(_)))),
+        "{owner:?}"
+    );
     assert_eq!(owner, member(&ctx, "pre", "owner"));
     assert_eq!(verdict(&ctx), (0, 0));
 }
@@ -201,10 +204,10 @@ fn a_lying_instruction_photo_fails_on_the_drain() {
         observe_packed(&data_codecs, &layouts, &transfer(60, true).data)
     };
     // Reseat the `data` part with the doctored photo (last write wins).
-    let ctx = expect_amount(run(&executed).record("data", claimed.values));
+    let ctx = expect_amount(run(&executed).record("data", claimed.root.fields));
     assert_eq!(
         member(&ctx, "post", "amount"),
-        Some(&AbsVal::known("950")),
+        Some(&Slot::known("950")),
         "the program really ran the honest 50"
     );
     let report = eval_schema(&transfer_schema(), &ctx, None);
@@ -223,8 +226,8 @@ fn a_lying_instruction_photo_fails_on_the_drain() {
 #[test]
 fn a_failed_execution_leaves_the_rule_open() {
     let ctx = expect_amount(run(&transfer(50, false)));
-    assert!(!ctx.values.contains_key("post"), "no post part on failure");
-    assert!(ctx.values.contains_key(&expect_ns().key("amount")));
+    assert!(!ctx.root.fields.contains_key("post"), "no post part on failure");
+    assert!(ctx.root.fields.contains_key(&expect_ns().key("amount")));
     let (fails, open) = verdict(&ctx);
     assert_eq!(fails, 0, "no guess");
     assert!(open >= 1, "the drain rule is open, got {open}");
@@ -234,7 +237,7 @@ fn a_failed_execution_leaves_the_rule_open() {
 #[test]
 fn an_overdraw_leaves_the_rule_open() {
     let ctx = expect_amount(run(&transfer(2000, true)));
-    assert!(!ctx.values.contains_key("post"), "no post part on failure");
+    assert!(!ctx.root.fields.contains_key("post"), "no post part on failure");
     let (fails, open) = verdict(&ctx);
     assert_eq!(fails, 0, "no guess");
     assert!(open >= 1, "the drain rule is open, got {open}");
@@ -258,9 +261,9 @@ fn an_unwatched_pre_seats_no_pre() {
         &layouts,
     )
     .expect("a missing account is not wiring");
-    assert!(!ctx.values.contains_key("pre"));
-    assert!(!ctx.values.contains_key("post"));
-    assert!(ctx.values.contains_key("data"));
+    assert!(!ctx.root.fields.contains_key("pre"));
+    assert!(!ctx.root.fields.contains_key("post"));
+    assert!(ctx.root.fields.contains_key("data"));
     let (fails, open) = verdict(&expect_amount(ctx));
     assert_eq!(fails, 0);
     assert!(open >= 1, "got {open}");

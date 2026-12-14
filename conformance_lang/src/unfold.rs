@@ -14,7 +14,7 @@ use syn::{
     Member, Pat, Stmt, Token, Type,
 };
 
-use crate::absval::{AbsVal, Atom};
+use crate::absval::{Atom, Partial, Slot as PhotoSlot};
 use crate::ir::{Schema, ValueCtx};
 use crate::observe::Fact;
 use crate::step::{or, star, then, unit, Flow, Trip};
@@ -1301,6 +1301,7 @@ impl Engine<'_> {
         let mut out = Vec::new();
         for (i, arm) in m.arms.iter().enumerate() {
             let Some(open) = left.clone() else { break };
+            // One path per value the pattern names: `"hi" | "bye"` is two.
             let enters = match (&field, pat_str_lits(&arm.pat)) {
                 (Some(field), Some(lits)) => {
                     let (hit, miss) = narrow(open, field, &lits);
@@ -1313,14 +1314,17 @@ impl Engine<'_> {
                     if arm.guard.is_none() && matches!(arm.pat, Pat::Wild(_) | Pat::Ident(_)) {
                         left = None;
                     }
-                    Some(open)
+                    vec![open]
                 }
             };
-            let Some(mut ctx) = enters else { continue };
-            if let Some((_, guard)) = &arm.guard {
-                ctx = self.unread(guard, ctx);
+            let many = enters.len() > 1;
+            for (j, mut ctx) in enters.into_iter().enumerate() {
+                if let Some((_, guard)) = &arm.guard {
+                    ctx = self.unread(guard, ctx);
+                }
+                let at = if many { format!("{label}.arm{i}.{j}") } else { format!("{label}.arm{i}") };
+                out = or(out, self.exec_expr(&arm.body, ctx, at, as_return));
             }
-            out = or(out, self.exec_expr(&arm.body, ctx, format!("{label}.arm{i}"), as_return));
         }
         out
     }
@@ -1927,10 +1931,7 @@ fn pat_ident(pat: &Pat) -> Option<String> {
 }
 
 fn fact_of_ctx(ctx: &ValueCtx, field: &str) -> Fact {
-    match ctx.values.get(field) {
-        Some(val) => abs_fact(val.clone()),
-        None => Fact::Unobserved,
-    }
+    slot_fact(ctx.read(field).clone())
 }
 
 /// A value that is known to be there, even when the walk could not read it.
@@ -1941,20 +1942,26 @@ fn there(fact: Fact) -> Fact {
     }
 }
 
-fn abs_fact(val: AbsVal) -> Fact {
-    match val {
-        AbsVal::Known(Atom::Str(s)) => Fact::Lit(s),
-        AbsVal::Known(Atom::Num(n)) => Fact::Num(n),
+fn slot_fact(slot: PhotoSlot) -> Fact {
+    match slot {
+        PhotoSlot::Unseen(_) => Fact::Unobserved,
+        PhotoSlot::Absent => Fact::Absent,
+        PhotoSlot::Present(Partial::Scalar(Atom::Str(s))) => Fact::Lit(s),
+        PhotoSlot::Present(Partial::Scalar(Atom::Num(n))) => Fact::Num(n),
         // A `Fact` is what Unfold reads off Rust source, and it reads strings.
         // It has no name for another kind of scalar, so that stays Unknown.
-        AbsVal::Known(_) => Fact::Unknown,
-        AbsVal::Absent => Fact::Absent,
-        AbsVal::Unknown => Fact::Unknown,
-        AbsVal::OneOf(vs) => Fact::OneOf(vs.into_iter().collect()),
-        AbsVal::Array(xs) => Fact::Array(xs.into_iter().map(abs_fact).collect()),
-        AbsVal::Record(m) | AbsVal::Whole(m) => {
-            Fact::Record(m.into_iter().map(|(k, v)| (k, abs_fact(v))).collect())
+        PhotoSlot::Present(Partial::Scalar(_)) | PhotoSlot::Present(Partial::Unseen(_)) => {
+            Fact::Unknown
         }
+        PhotoSlot::Present(Partial::List(xs)) => {
+            Fact::Array(xs.into_iter().map(slot_fact).collect())
+        }
+        PhotoSlot::Present(Partial::Object(obj)) => Fact::Record(
+            obj.fields
+                .into_iter()
+                .map(|(k, v)| (k, slot_fact(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -1970,39 +1977,45 @@ fn cond_fields_known(cond: &Cond, schema: &Schema) -> bool {
 }
 
 /// A test **narrows** the photo; it does not overwrite it. Each branch sees
-/// what was already known *and* what the test adds: `(when it holds, when it
-/// does not)`. Where the two cannot both be true, that branch cannot run, and
-/// there is no path for it.
-fn narrow(ctx: ValueCtx, field: &str, lits: &[String]) -> (Option<ValueCtx>, Option<ValueCtx>) {
-    // The field as one of `values`: no value left is no path at all.
-    let holding = |ctx: ValueCtx, mut values: Vec<String>| match values.len() {
-        0 => None,
-        1 => Some(ctx.lit(field, values.remove(0))),
-        _ => Some(ctx.one_of(field, values)),
+/// what was already known *and* what the test adds: `(the paths where it
+/// holds, the path where it does not)`. A test that names several values
+/// splits the path: one path per value. Where a branch cannot be true, there
+/// is no path for it.
+fn narrow(ctx: ValueCtx, field: &str, lits: &[String]) -> (Vec<ValueCtx>, Option<ValueCtx>) {
+    // One path per value; no value left is no path at all.
+    let holding = |ctx: ValueCtx, values: Vec<String>| -> Vec<ValueCtx> {
+        values.into_iter().map(|v| ctx.clone().lit(field, v)).collect()
     };
     let without = |ctx: ValueCtx| lits.iter().fold(ctx, |c, l| c.exclude(field, l));
-    match ctx.values.get(field).cloned() {
+    match ctx.read(field).clone() {
         // The photo already answers the test: one branch runs.
-        Some(AbsVal::Known(atom)) if lits.iter().any(|l| atom.is_str(l)) => (Some(ctx), None),
-        Some(AbsVal::Known(_) | AbsVal::Absent) => (None, Some(ctx)),
-        // Each path of the photo goes to the side it belongs on.
-        Some(AbsVal::OneOf(set)) => {
-            let (hit, miss) = set.into_iter().partition(|v| lits.contains(v));
-            (holding(ctx.clone(), hit), holding(ctx, miss))
+        PhotoSlot::Present(Partial::Scalar(atom)) if lits.iter().any(|l| atom.is_str(l)) => {
+            (vec![ctx], None)
         }
-        // Nobody wrote it: the test is all that is known — less what an
-        // earlier `else` on this path already ruled out.
-        None => {
-            let ruled_out = ctx.excluded.get(field);
+        PhotoSlot::Present(Partial::Scalar(_)) | PhotoSlot::Absent => (vec![], Some(ctx)),
+        // Unseen (or Present-but-unseen): the test is all that is known, less
+        // what an earlier `else` on this path already ruled out.
+        PhotoSlot::Unseen(ruled_out) | PhotoSlot::Present(Partial::Unseen(ruled_out)) => {
             let open = lits
                 .iter()
-                .filter(|l| !ruled_out.is_some_and(|x| x.contains(*l)))
+                .filter(|l| !ruled_out.contains(*l))
                 .cloned()
                 .collect();
             (holding(ctx.clone(), open), Some(without(ctx)))
         }
-        // Unknown, or not a scalar: the walk cannot compare it.
-        Some(_) => (holding(ctx.clone(), lits.to_vec()), Some(without(ctx))),
+        // Not a scalar: the walk cannot compare it.
+        PhotoSlot::Present(Partial::List(_) | Partial::Object(_)) => {
+            (holding(ctx.clone(), lits.to_vec()), Some(without(ctx)))
+        }
+    }
+}
+
+/// The label of one `then` path: which value the test bound, when it bound
+/// one of several.
+fn then_label(label: &str, field: &str, test: &str, ctx: &ValueCtx, many: bool) -> String {
+    match ctx.read(field) {
+        PhotoSlot::Present(Partial::Scalar(v)) if many => format!("{label}.then[{field}=={v:?}]"),
+        _ => format!("{label}.then[{test}]"),
     }
 }
 
@@ -2011,8 +2024,8 @@ fn split_cond(cond: &Cond, ctx: ValueCtx, label: &str) -> CondSplit {
         Cond::Eq { field, lit } => {
             let (then, other) = narrow(ctx, field, std::slice::from_ref(lit));
             (
-                then.map(|c| (c, format!("{label}.then[{field}=={lit}]")))
-                    .into_iter()
+                then.into_iter()
+                    .map(|c| (c, format!("{label}.then[{field}=={lit}]")))
                     .collect(),
                 other
                     .map(|c| (c, format!("{label}.else[{field}=={lit}]")))
@@ -2022,9 +2035,14 @@ fn split_cond(cond: &Cond, ctx: ValueCtx, label: &str) -> CondSplit {
         }
         Cond::In { field, lits } => {
             let (then, other) = narrow(ctx, field, lits);
+            let many = then.len() > 1;
+            let test = format!("{field} in {lits:?}");
             (
-                then.map(|c| (c, format!("{label}.then[{field} in {lits:?}]")))
-                    .into_iter()
+                then.into_iter()
+                    .map(|c| {
+                        let l = then_label(label, field, &test, &c, many);
+                        (c, l)
+                    })
                     .collect(),
                 other
                     .map(|c| (c, format!("{label}.else[{field} in {lits:?}]")))

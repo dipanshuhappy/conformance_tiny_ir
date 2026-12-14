@@ -15,14 +15,12 @@
 
 pub mod world;
 
-use std::collections::BTreeMap;
-
 use serum_demo::{market_schema, SERUM_DEX_V1, TAIL_PADDING_HEX};
 use solana_litesvm::Trace;
 use solana_observe::{account_field, observe_envelope, path_field, AccountEnvelope, Codec, Codecs};
 use tiny_ir::{
-    defined, eq_field, joined, one_of, pred_eq, when, AbsVal, Atom, Fact, Field, GhostNs, Schema,
-    ValueCtx,
+    defined, eq_field, joined, one_of, pred_eq, when, Atom, Fact, Field, GhostNs, Object, Partial,
+    Schema, Slot, ValueCtx,
 };
 
 /// serum-ts layout version 1, second deployment (380-byte markets).
@@ -217,8 +215,8 @@ pub fn observe(schema: &Schema, codecs: &Codecs, env: &AccountEnvelope, address:
 
 /// The value a photo holds at `field`, as text.
 pub fn known<'a>(ctx: &'a ValueCtx, field: &str) -> Option<&'a str> {
-    match ctx.values.get(field)? {
-        AbsVal::Known(Atom::Str(s)) => Some(s),
+    match ctx.read(field) {
+        Slot::Present(Partial::Scalar(Atom::Str(s))) => Some(s),
         _ => None,
     }
 }
@@ -227,12 +225,10 @@ pub fn known<'a>(ctx: &'a ValueCtx, field: &str) -> Option<&'a str> {
 
 /// One serum-ts listing entry, seen whole: `name`, `deprecated`, `program_id`.
 pub fn listing_photo(name: &str, deprecated: bool, program_id: &str) -> ValueCtx {
-    let mut ctx = ValueCtx::default()
+    ValueCtx::closed()
         .put("name", Fact::Lit(name.into()))
         .put("deprecated", Fact::Lit(deprecated.to_string()))
-        .put("program_id", Fact::Lit(program_id.into()));
-    ctx.whole = true;
-    ctx
+        .put("program_id", Fact::Lit(program_id.into()))
 }
 
 /// The policy law, on the joined photo `{listing, market}`:
@@ -335,16 +331,16 @@ pub fn identity_frozen_schema() -> Schema {
 
 // -------------------------------------------------------------------- folds
 
-fn part<'a>(step: &'a ValueCtx, name: &str) -> Option<&'a BTreeMap<String, AbsVal>> {
-    match step.values.get(name)? {
-        AbsVal::Record(m) | AbsVal::Whole(m) => Some(m),
+fn part<'a>(step: &'a ValueCtx, name: &str) -> Option<&'a Object> {
+    match step.read(name) {
+        Slot::Present(Partial::Object(m)) => Some(m),
         _ => None,
     }
 }
 
 fn member<'a>(step: &'a ValueCtx, name: &str, field: &str) -> Option<&'a str> {
-    match part(step, name)?.get(field)? {
-        AbsVal::Known(Atom::Str(s)) => Some(s),
+    match part(step, name)?.read(field) {
+        Slot::Present(Partial::Scalar(Atom::Str(s))) => Some(s),
         _ => None,
     }
 }
@@ -371,7 +367,7 @@ pub fn reinit_fold(trace: &Trace) -> ValueCtx {
     let mut answer: Option<bool> = None;
     for step in &trace.steps {
         let is_init = member(step, "data", "tag") == Some(tag::INITIALIZE_MARKET);
-        let accepted = step.values.contains_key("post");
+        let accepted = step.root.fields.contains_key("post");
         if is_init && was_initialized {
             answer = Some(answer.unwrap_or(false) || accepted);
         }
@@ -448,7 +444,7 @@ pub fn after_close_fold(trace: &Trace, marker: Marker) -> ValueCtx {
         }
         if member(step, "data", "tag").is_some_and(|t| tag::EXITS.contains(&t)) {
             exit_tried = true;
-            exit_refused |= !step.values.contains_key("post");
+            exit_refused |= !step.root.fields.contains_key("post");
         }
     }
     let ns = after_close_ns();

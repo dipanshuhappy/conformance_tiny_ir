@@ -78,7 +78,7 @@ fn an_unreadable_account_leaves_the_rule_open() {
     ];
     let summary = observe_ledger(0, 500, &oos);
     // the ghost is not written: a hole in the sum is not a guessed total
-    assert!(!summary.values.contains_key(&solvency_ns().key(PC_OWED)));
+    assert!(!summary.root.fields.contains_key(&solvency_ns().key(PC_OWED)));
     assert_eq!(verdict(&summary), (0, 1));
 }
 

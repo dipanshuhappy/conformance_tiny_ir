@@ -1,8 +1,8 @@
 //! Borsh packed layouts: extents read from the data, seated by one `WireFragment`.
 
 use conformance_lang::{
-    eval_schema, nested, one_of, refine, unique, AbsVal, Field, FindingKind, Locator, Schema,
-    ValueCtx,
+    eval_schema, nested, one_of, refine, unique, Field, FindingKind, Locator, Partial, Schema,
+    Slot, ValueCtx,
 };
 use solana_observe::{observe_packed, path_field, Codec, Codecs, Layout};
 
@@ -104,17 +104,17 @@ fn packed_values_decode() {
     let none = observe_packed(&codecs, &layouts, &vault_bytes(None, &["ab", "xyz"], 1));
     let some = observe_packed(&codecs, &layouts, &vault_bytes(Some(42), &["ab", "xyz"], 1));
     assert_eq!(
-        none.values["owner"],
-        AbsVal::known(bs58::encode([0x07u8; 32]).into_string())
+        none.read("owner"),
+        &Slot::known(bs58::encode([0x07u8; 32]).into_string())
     );
-    assert_eq!(none.values["count"], AbsVal::Absent);
-    assert_eq!(some.values["count"], AbsVal::known("42"));
+    assert_eq!(none.read("count"), &Slot::Absent);
+    assert_eq!(some.read("count"), &Slot::known("42"));
     for ctx in [&none, &some] {
         assert_eq!(
-            ctx.values["names"],
-            AbsVal::Array(vec![AbsVal::known("ab"), AbsVal::known("xyz")])
+            ctx.read("names"),
+            &Slot::list(vec![Slot::known("ab"), Slot::known("xyz")])
         );
-        assert_eq!(ctx.values["flag"], AbsVal::known("true"));
+        assert_eq!(ctx.read("flag"), &Slot::known("true"));
         let report = eval_schema(&vault_schema(), ctx, None);
         assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
@@ -151,9 +151,9 @@ fn truncated_field_is_absent_and_later_fields_unobserved() {
     let cut = &full[..32 + 1 + 4 + 6 + 4 + 1];
     let ctx = observe_packed(&codecs, &layouts, cut);
     assert_eq!(geometry(&ctx, "count"), (33, 1));
-    assert_eq!(ctx.values["names"], AbsVal::Absent);
+    assert_eq!(ctx.read("names"), &Slot::Absent);
     assert!(!ctx.wire.contains_key("names"));
-    assert!(!ctx.values.contains_key("flag"));
+    assert!(!ctx.root.fields.contains_key("flag"));
     assert!(!ctx.wire.contains_key("flag"));
 
     let report = eval_schema(&vault_schema(), &ctx, None);
@@ -175,10 +175,10 @@ fn unreadable_option_tag_is_unknown_and_stops() {
     let mut bytes = vault_bytes(None, &["ab"], 1);
     bytes[32] = 2;
     let ctx = observe_packed(&codecs, &layouts, &bytes);
-    assert_eq!(ctx.values["count"], AbsVal::Unknown);
+    assert_eq!(ctx.read("count"), &Slot::unknown());
     assert!(!ctx.wire.contains_key("count"));
-    assert!(!ctx.values.contains_key("names"));
-    assert!(!ctx.values.contains_key("flag"));
+    assert!(!ctx.root.fields.contains_key("names"));
+    assert!(!ctx.root.fields.contains_key("flag"));
     let report = eval_schema(&vault_schema(), &ctx, None);
     assert!(report.ok(), "{}", report.fail_summary());
 }
@@ -193,9 +193,9 @@ fn invalid_utf8_string_is_unknown_and_walk_continues() {
     let mut bytes = 2u32.to_le_bytes().to_vec();
     bytes.extend([0xff, 0xfe, 1]);
     let ctx = observe_packed(&codecs, &layouts, &bytes);
-    assert_eq!(ctx.values["memo"], AbsVal::Unknown);
+    assert_eq!(ctx.read("memo"), &Slot::unknown());
     assert_eq!(geometry(&ctx, "memo"), (1, 6));
-    assert_eq!(ctx.values["flag"], AbsVal::known("true"));
+    assert_eq!(ctx.read("flag"), &Slot::known("true"));
     assert_eq!(geometry(&ctx, "flag"), (7, 1));
 }
 
@@ -242,10 +242,10 @@ fn config_bytes(fee_bps: u16) -> Vec<u8> {
 fn nested_struct_is_a_record() {
     let (layouts, codecs, schema) = config_layout();
     let ctx = observe_packed(&codecs, &layouts, &config_bytes(30));
-    let AbsVal::Record(cfg) = &ctx.values["cfg"] else {
-        panic!("{:?}", ctx.values["cfg"]);
+    let Slot::Present(Partial::Object(cfg)) = ctx.read("cfg") else {
+        panic!("{:?}", ctx.read("cfg"));
     };
-    assert_eq!(cfg["fee_bps"], AbsVal::known("30"));
+    assert_eq!(cfg.read("fee_bps"), &Slot::known("30"));
     assert_eq!(geometry(&ctx, "cfg"), (1, 34));
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
@@ -295,7 +295,7 @@ fn unit_enum_variant_index_one_of() {
         rest: None,
     };
     let open = observe_packed(&kind_codecs(), &kind_layout(), &[0, 1]);
-    assert_eq!(open.values["kind"], AbsVal::known("0"));
+    assert_eq!(open.read("kind"), &Slot::known("0"));
     assert_eq!(geometry(&open, "flag"), (2, 1));
     assert!(eval_schema(&schema, &open, None).findings.is_empty());
 
@@ -313,11 +313,11 @@ fn data_enum_variant_is_record_and_shifts() {
     bytes.push(1);
     let ctx = observe_packed(&kind_codecs(), &kind_layout(), &bytes);
     assert_eq!(
-        ctx.values["kind"],
-        AbsVal::Record(
+        ctx.read("kind"),
+        &Slot::object(
             [
-                ("variant".to_string(), AbsVal::known("2")),
-                ("max".to_string(), AbsVal::known("500")),
+                ("variant".to_string(), Slot::known("2")),
+                ("max".to_string(), Slot::known("500")),
             ]
             .into_iter()
             .collect()
@@ -330,8 +330,8 @@ fn data_enum_variant_is_record_and_shifts() {
 #[test]
 fn enum_index_out_of_range_is_unknown_and_stops() {
     let ctx = observe_packed(&kind_codecs(), &kind_layout(), &[5, 1]);
-    assert_eq!(ctx.values["kind"], AbsVal::Unknown);
-    assert!(!ctx.values.contains_key("flag"));
+    assert_eq!(ctx.read("kind"), &Slot::unknown());
+    assert!(!ctx.root.fields.contains_key("flag"));
 }
 
 #[test]
@@ -343,8 +343,8 @@ fn fixed_array_of_elements() {
     let codecs: Codecs = [("levels", Codec::U16Le)].into_iter().collect();
     let ctx = observe_packed(&codecs, &layouts, &[1, 0, 2, 0, 3, 0]);
     assert_eq!(
-        ctx.values["levels"],
-        AbsVal::Array(vec![AbsVal::known("1"), AbsVal::known("2"), AbsVal::known("3")])
+        ctx.read("levels"),
+        &Slot::list(vec![Slot::known("1"), Slot::known("2"), Slot::known("3")])
     );
     assert_eq!(geometry(&ctx, "levels"), (1, 6));
 }

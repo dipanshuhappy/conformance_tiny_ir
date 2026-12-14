@@ -73,7 +73,7 @@ fn one_instruction_cannot_see_the_books() {
         ..t.steps[i].post.clone()
     };
     let ctx = books_step(&op, op.photo().expect("names"));
-    assert!(!ctx.values.contains_key(&books_ns().key("pc_owed")));
+    assert!(!ctx.root.fields.contains_key(&books_ns().key("pc_owed")));
     assert_eq!(
         judge("per-op", &books_rules(), &ctx),
         open(&[

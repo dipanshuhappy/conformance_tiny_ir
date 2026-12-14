@@ -7,8 +7,8 @@
 //! No new Eval arm exists for any of this. That is the point.
 
 use conformance_lang::{
-    eq_field, eval_schema, joined, one_of, pred_eq, when, AbsVal, Atom, Fact, Field, FindingKind,
-    GhostNs, Invariant, Locator, Schema, ValueCtx,
+    eq_field, eval_schema, joined, one_of, pred_eq, when, Atom, Fact, Field, FindingKind,
+    GhostNs, Invariant, Locator, Partial, Schema, Slot, ValueCtx,
 };
 
 fn field(name: &str, invariants: Vec<Invariant>) -> Field {
@@ -41,28 +41,24 @@ fn verdict(s: &Schema, ctx: &ValueCtx) -> (usize, usize) {
     (fails, open)
 }
 
-/// A snapshot (whole) seats as `Whole`; an observation seats as `Record` —
-/// so can't-tell survives the join.
+/// A snapshot (whole) seats with `Others::Absent`; an observation seats with
+/// `Others::Unseen` — so can't-tell survives the join.
 #[test]
 fn joined_keeps_each_parts_way_of_seeing() {
-    let pre = ValueCtx {
-        whole: true,
-        ..ValueCtx::default()
-    }
-    .lit("owner", "A1");
+    let pre = ValueCtx::closed().lit("owner", "A1");
     let data = ValueCtx::default().lit("amount", "50");
     let txn = joined([("pre", pre), ("data", data)]).expect("wiring is fine");
     assert_eq!(
-        txn.values["pre"],
-        AbsVal::Whole([("owner".to_string(), AbsVal::known("A1"))].into()),
+        txn.root.fields["pre"],
+        Slot::whole([("owner".to_string(), Slot::known("A1"))].into()),
     );
     assert_eq!(
-        txn.values["data"],
-        AbsVal::Record([("amount".to_string(), AbsVal::known("50"))].into()),
+        txn.root.fields["data"],
+        Slot::object([("amount".to_string(), Slot::known("50"))].into()),
     );
     // The joined photo itself is an observation: an unseated name is
     // unobserved, never Absent — a ghost not yet written must stay open.
-    assert!(!txn.whole);
+    assert!(!txn.is_whole());
 }
 
 /// Frozen field: `post.owner == pre.owner` — an ordinary `eq_field` across
@@ -134,11 +130,7 @@ fn an_unread_pre_keeps_the_gate_open_never_a_guess() {
     .unwrap();
     assert_eq!(verdict(&s, &unread), (0, 1));
     // Whole pre without state → state is surely absent → the gate is false.
-    let pre_whole = ValueCtx {
-        whole: true,
-        ..ValueCtx::default()
-    }
-    .lit("other", "x");
+    let pre_whole = ValueCtx::closed().lit("other", "x");
     let absent = joined([
         ("pre", pre_whole),
         ("post", ValueCtx::default().lit("state", "Filled")),
@@ -147,33 +139,24 @@ fn an_unread_pre_keeps_the_gate_open_never_a_guess() {
     assert_eq!(verdict(&s, &absent), (0, 0));
 }
 
-/// A `OneOf` inside a record is not split into paths (splitting is top-level);
-/// the predicate must still never guess: decided only when every member
-/// agrees.
+/// Two ways the old state could be are two paths, so two joined photos — and
+/// each decides, even with the state inside the `pre` record. (A photo that
+/// packed both into one could only shrug here.)
 #[test]
-fn a_one_of_inside_a_record_decides_only_when_all_members_agree() {
+fn each_path_of_pre_is_its_own_joined_photo_and_decides() {
     let s = schema(vec![field(
         "post.state",
         vec![when(pred_eq("pre.state", "Open"), one_of(&["Cancelled"]))],
     )]);
-    let mixed = joined([
-        (
-            "pre",
-            ValueCtx::default().one_of("state", ["Open", "Filled"]),
-        ),
-        ("post", ValueCtx::default().lit("state", "Filled")),
-    ])
-    .unwrap();
-    assert_eq!(verdict(&s, &mixed), (0, 1), "could be either; cannot tell");
-    let none = joined([
-        (
-            "pre",
-            ValueCtx::default().one_of("state", ["Filled", "Closed"]),
-        ),
-        ("post", ValueCtx::default().lit("state", "Whatever")),
-    ])
-    .unwrap();
-    assert_eq!(verdict(&s, &none), (0, 0), "no member opens the gate");
+    let on = |pre_state| {
+        joined([
+            ("pre", ValueCtx::default().lit("state", pre_state)),
+            ("post", ValueCtx::default().lit("state", "Filled")),
+        ])
+        .unwrap()
+    };
+    assert_eq!(verdict(&s, &on("Open")), (1, 0), "an Open order may only be Cancelled");
+    assert_eq!(verdict(&s, &on("Filled")), (0, 0), "the gate is shut");
 }
 
 /// `joined` is a disjoint union: a place has exactly one writer, and the
@@ -215,9 +198,9 @@ fn the_drain_bug_is_caught_without_an_eval_calculator() {
     // both sides are readable; otherwise writes nothing — the rule stays open.
     let expect = |ctx: ValueCtx| -> ValueCtx {
         let read = |part: &str, member: &str| -> Option<u64> {
-            match ctx.values.get(part)? {
-                AbsVal::Whole(m) | AbsVal::Record(m) => match m.get(member)? {
-                    AbsVal::Known(Atom::Str(s)) => s.parse().ok(),
+            match ctx.root.fields.get(part)? {
+                Slot::Present(Partial::Object(obj)) => match obj.fields.get(member)? {
+                    Slot::Present(Partial::Scalar(Atom::Str(s))) => s.parse().ok(),
                     _ => None,
                 },
                 _ => None,

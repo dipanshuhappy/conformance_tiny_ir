@@ -1,6 +1,6 @@
 //! Evaluate Invariants of a Schema against one observed state (`ValueCtx`).
 
-use crate::absval::AbsVal;
+use crate::absval::{Atom, Others, Partial, Slot};
 use crate::ir::{Field, Form, Invariant, Locator, Predicate, Rewrite, Schema, ValueCtx};
 use crate::observe::Fact;
 
@@ -85,7 +85,7 @@ pub fn eval_schema(schema: &Schema, ctx: &ValueCtx, site_label: Option<&str>) ->
         for prop in &field.invariants {
             if let Some(inner) = optional_nested(prop) {
                 match ctx.read(&field.name) {
-                    Some(AbsVal::Absent) => {}
+                    Slot::Absent => {}
                     _ => report.merge(eval_walk(ctx, &field.name, inner, site_label)),
                 }
             } else if let Invariant::Nested(inner) = prop {
@@ -132,8 +132,11 @@ pub fn eval_schema(schema: &Schema, ctx: &ValueCtx, site_label: Option<&str>) ->
         // Every name the Schema does not list is scored by `rest`. One that is
         // seen and illegal is illegal whatever else there is.
         let listed = |name: &String| schema.fields.iter().any(|f| f.name == *name);
-        for name in ctx.values.keys().filter(|name| !listed(name)) {
-            let slot = Field {
+        for (name, slot) in &ctx.root.fields {
+            if listed(name) || slot.is_unseen_empty() {
+                continue;
+            }
+            let field_slot = Field {
                 name: name.clone(),
                 locator: Locator::Path(name.clone()),
                 invariants: vec![],
@@ -145,13 +148,13 @@ pub fn eval_schema(schema: &Schema, ctx: &ValueCtx, site_label: Option<&str>) ->
                     schema,
                     name,
                     site_label,
-                    eval_invariant(ctx, &slot, rule),
+                    eval_invariant(ctx, &field_slot, rule),
                 );
             }
         }
         // A photo that was not seen whole may hide names. None seen is then
         // not "there are none": it is not a pass.
-        if !ctx.whole {
+        if !ctx.is_whole() {
             push_eval(
                 &mut report,
                 schema,
@@ -176,19 +179,11 @@ pub fn eval_rewrite(
     site_label: Option<&str>,
 ) -> CheckReport {
     let mut report = CheckReport::default();
-    // The write is one fact, so it is scored once: on any path of `pre` where P holds.
-    let mut holds = false;
-    let mut undecided = None;
-    for path in paths(pre, &rw.pred) {
-        match eval_predicate(&path, &rw.pred) {
-            Ok(true) => {
-                holds = true;
-                break;
-            }
-            Ok(false) => {}
-            Err(e) => undecided = Some(e),
-        }
-    }
+    // The write is one fact, scored once, where P holds on `pre`.
+    let (holds, undecided) = match eval_predicate(pre, &rw.pred) {
+        Ok(h) => (h, None),
+        Err(e) => (false, Some(e)),
+    };
     if holds {
         let ctx = ValueCtx::default().put(&rw.field, write.clone());
         let field = Field {
@@ -232,53 +227,42 @@ pub fn eval_invariant(ctx: &ValueCtx, field: &Field, prop: &Invariant) -> Result
     // the rule (and the path split below) to read. Unobserved stays unseated:
     // every rule says so honestly on its own.
     let seated;
-    let ctx = if ctx.read(&field.name).is_none() && field.name.contains('.') {
-        match resolve_path(ctx, &field.name) {
-            Resolved::Val(v) => {
-                let mut through = ctx.clone();
-                through.values.insert(field.name.clone(), v);
-                seated = through;
-                &seated
-            }
-            Resolved::Unobserved => ctx,
+    let ctx = if !ctx.root.fields.contains_key(&field.name) && field.name.contains('.') {
+        let resolved = resolve_path(ctx, &field.name);
+        if resolved.is_unseen_empty() {
+            ctx
+        } else {
+            let mut through = ctx.clone();
+            through.root.fields.insert(field.name.clone(), resolved);
+            seated = through;
+            &seated
         }
     } else {
         ctx
     };
-    // Path split, for the field being scored. A `OneOf` photo is several paths,
-    // and a rule is scored on one path at a time — `any` most of all: hi may
-    // pass its first half and bye its second, and neither path is illegal.
-    if let Some(AbsVal::OneOf(set)) = ctx.read(&field.name) {
-        return all_of(set.iter().map(|value| {
-            let mut path = ctx.clone();
-            path.values
-                .insert(field.name.clone(), AbsVal::known(value.clone()));
-            eval_invariant(&path, field, prop)
-        }));
-    }
     match prop {
         Invariant::Defined => match ctx.read(&field.name) {
-            None => Err(EvalError::Undecidable(format!(
+            Slot::Unseen(_) => Err(EvalError::Undecidable(format!(
                 "Invariant defined: `{0}` unobserved",
                 field.name
             ))),
-            Some(AbsVal::Absent) => Err(EvalError::Fail(format!(
+            Slot::Absent => Err(EvalError::Fail(format!(
                 "Invariant defined failed: field `{}` is absent",
                 field.name
             ))),
-            Some(AbsVal::Unknown) => Err(EvalError::Undecidable(format!(
-                "Invariant defined: `{}` Unknown",
+            Slot::Present(Partial::Unseen(_)) => Err(EvalError::Undecidable(format!(
+                "Invariant defined: `{}` unseen",
                 field.name
             ))),
-            Some(_) => Ok(()),
+            Slot::Present(_) => Ok(()),
         },
         Invariant::Absent => match ctx.read(&field.name) {
-            None => Err(EvalError::Undecidable(format!(
+            Slot::Unseen(_) => Err(EvalError::Undecidable(format!(
                 "Invariant absent: `{}` unobserved",
                 field.name
             ))),
-            Some(AbsVal::Absent) => Ok(()),
-            Some(_) => Err(EvalError::Fail(format!(
+            Slot::Absent => Ok(()),
+            Slot::Present(_) => Err(EvalError::Fail(format!(
                 "Invariant absent failed: field `{}` is present",
                 field.name
             ))),
@@ -335,14 +319,10 @@ pub fn eval_invariant(ctx: &ValueCtx, field: &Field, prop: &Invariant) -> Result
                 )))
             }
         }
-        Invariant::When { pred, then } => {
-            all_of(paths(ctx, pred).iter().map(|path| {
-                match eval_predicate(path, pred)? {
-                    true => eval_invariant(path, field, then),
-                    false => Ok(()),
-                }
-            }))
-        }
+        Invariant::When { pred, then } => match eval_predicate(ctx, pred)? {
+            true => eval_invariant(ctx, field, then),
+            false => Ok(()),
+        },
         Invariant::All(props) => all_of(props.iter().map(|p| eval_invariant(ctx, field, p))),
         Invariant::One(options) => {
             let mut fits = 0;
@@ -459,21 +439,18 @@ fn eval_items(
     ctx: &ValueCtx,
     field: &Field,
     rule: &str,
-    score: impl FnOnce(&[AbsVal]) -> Result<(), EvalError>,
+    score: impl FnOnce(&[Slot]) -> Result<(), EvalError>,
 ) -> Result<(), EvalError> {
     let name = &field.name;
     match ctx.read(name) {
-        None => Err(EvalError::Undecidable(format!(
-            "Invariant {rule}: `{name}` unobserved"
+        Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => Err(EvalError::Undecidable(format!(
+            "Invariant {rule}: `{name}` unseen"
         ))),
-        Some(AbsVal::Unknown) => Err(EvalError::Undecidable(format!(
-            "Invariant {rule} on `{name}`: value Unknown"
-        ))),
-        Some(AbsVal::Absent) => Err(EvalError::Fail(format!(
+        Slot::Absent => Err(EvalError::Fail(format!(
             "Invariant {rule} failed: `{name}` is absent"
         ))),
-        Some(AbsVal::Array(items)) => score(items),
-        Some(_) => Err(EvalError::Fail(format!(
+        Slot::Present(Partial::List(items)) => score(items),
+        Slot::Present(_) => Err(EvalError::Fail(format!(
             "Invariant {rule} failed: `{name}` is not a list"
         ))),
     }
@@ -484,7 +461,7 @@ fn eval_items(
 fn eval_place(
     ctx: &ValueCtx,
     field: &Field,
-    items: &[AbsVal],
+    items: &[Slot],
     at: usize,
     rule: &Invariant,
 ) -> Result<(), EvalError> {
@@ -495,94 +472,66 @@ fn eval_place(
         wire: None,
     };
     let mut here = ctx.clone();
-    here.values.insert(
+    here.root.fields.insert(
         slot.name.clone(),
-        items.get(at).cloned().unwrap_or(AbsVal::Absent),
+        items.get(at).cloned().unwrap_or(Slot::Absent),
     );
     eval_invariant(&here, &slot, rule)
 }
 
-/// What a dotted path finds in the photo.
-enum Resolved {
-    Val(AbsVal),
-    /// Nobody looked: not a value, and not known to be absent.
-    Unobserved,
-}
-
 /// Resolve a dotted path: the longest flat key that matches, then down
-/// through records. A `Whole` without the member surely lacks it; an observed
-/// `Record` without it was not looked at; a scalar or a list surely has no
-/// named member at all.
-fn resolve_path(ctx: &ValueCtx, path: &str) -> Resolved {
+/// through objects. An `Others::Absent` object without the member surely lacks
+/// it; an `Others::Unseen` object without it was not looked at; a scalar or a
+/// list surely has no named member at all.
+fn resolve_path(ctx: &ValueCtx, path: &str) -> Slot {
     let segs: Vec<&str> = path.split('.').collect();
     for cut in (1..=segs.len()).rev() {
         let key = segs[..cut].join(".");
-        let Some(found) = ctx.read(&key) else { continue };
-        let mut cur = found.clone();
+        if !ctx.root.fields.contains_key(&key) {
+            continue;
+        }
+        let mut cur = ctx.root.fields[&key].clone();
         for seg in &segs[cut..] {
             cur = match cur {
-                AbsVal::Whole(m) => m.get(*seg).cloned().unwrap_or(AbsVal::Absent),
-                AbsVal::Record(m) => match m.get(*seg) {
-                    Some(v) => v.clone(),
-                    None => return Resolved::Unobserved,
-                },
-                AbsVal::Unknown => return Resolved::Val(AbsVal::Unknown),
+                Slot::Present(Partial::Object(obj)) => obj.read(seg).clone(),
+                Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => return Slot::unseen(),
                 // a scalar, a list, or nothing: surely no member of this name
-                AbsVal::Known(_) | AbsVal::Array(_) | AbsVal::OneOf(_) | AbsVal::Absent => {
-                    return Resolved::Val(AbsVal::Absent)
+                Slot::Absent | Slot::Present(Partial::Scalar(_) | Partial::List(_)) => {
+                    return Slot::Absent
                 }
             };
         }
-        return Resolved::Val(cur);
+        return cur;
     }
-    if ctx.whole {
-        Resolved::Val(AbsVal::Absent)
-    } else {
-        Resolved::Unobserved
+    match ctx.root.others {
+        Others::Absent => Slot::Absent,
+        Others::Unseen => Slot::unseen(),
     }
 }
 
-/// This slot compared to the photo's value at `other`. A `OneOf` on either
-/// side is paths, not a set: the comparison must hold on every pair of members
-/// to pass, and one failing pair — each member really happens — is a Fail.
+/// This slot compared to the photo's value at `other`.
 fn eval_cmp_field(
     ctx: &ValueCtx,
     name: &str,
     op: crate::ir::CmpOp,
     other: &str,
 ) -> Result<(), EvalError> {
-    let left = match resolve_path(ctx, name) {
-        Resolved::Val(v) => v,
-        Resolved::Unobserved => {
-            return Err(EvalError::Undecidable(format!(
-                "Invariant eq_field: `{name}` unobserved"
-            )))
-        }
-    };
-    let right = match resolve_path(ctx, other) {
-        Resolved::Val(v) => v,
-        Resolved::Unobserved => {
-            return Err(EvalError::Undecidable(format!(
-                "Invariant eq_field: `{other}` unobserved"
-            )))
-        }
-    };
-    let sides = |v: AbsVal| -> Vec<AbsVal> {
-        match v {
-            AbsVal::OneOf(set) => set.into_iter().map(AbsVal::known).collect(),
-            v => vec![v],
-        }
-    };
-    let mut answers = Vec::new();
-    for l in sides(left) {
-        for r in sides(right.clone()) {
-            answers.push(match op {
-                crate::ir::CmpOp::Eq => eq_pair(name, other, &l, &r),
-                op => ordered_pair(name, other, op, &l, &r),
-            });
-        }
+    let left = resolve_path(ctx, name);
+    let right = resolve_path(ctx, other);
+    if matches!(left, Slot::Unseen(_)) {
+        return Err(EvalError::Undecidable(format!(
+            "Invariant eq_field: `{name}` unobserved"
+        )));
     }
-    all_of(answers)
+    if matches!(right, Slot::Unseen(_)) {
+        return Err(EvalError::Undecidable(format!(
+            "Invariant eq_field: `{other}` unobserved"
+        )));
+    }
+    match op {
+        crate::ir::CmpOp::Eq => eq_pair(name, other, &left, &right),
+        op => ordered_pair(name, other, op, &left, &right),
+    }
 }
 
 /// Order is a fact about numbers. A hole is a hole; everything else that is
@@ -592,18 +541,20 @@ fn ordered_pair(
     name: &str,
     other: &str,
     op: crate::ir::CmpOp,
-    l: &AbsVal,
-    r: &AbsVal,
+    l: &Slot,
+    r: &Slot,
 ) -> Result<(), EvalError> {
     use crate::ir::CmpOp;
-    if matches!(l, AbsVal::Unknown) || matches!(r, AbsVal::Unknown) {
+    if matches!(l, Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)))
+        || matches!(r, Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)))
+    {
         return Err(EvalError::Undecidable(format!(
-            "Invariant cmp_field on `{name}`: a side is Unknown"
+            "Invariant cmp_field on `{name}`: a side is unseen"
         )));
     }
-    let number = |v: &AbsVal, at: &str| match v {
-        AbsVal::Known(crate::absval::Atom::Num(n)) => Ok(*n),
-        AbsVal::Absent => Err(EvalError::Fail(format!(
+    let number = |v: &Slot, at: &str| match v {
+        Slot::Present(Partial::Scalar(Atom::Num(n))) => Ok(*n),
+        Slot::Absent => Err(EvalError::Fail(format!(
             "Invariant cmp_field failed: `{at}` is absent, which has no place in an order"
         ))),
         other_val => Err(EvalError::Fail(format!(
@@ -627,17 +578,20 @@ fn ordered_pair(
     }
 }
 
-fn eq_pair(name: &str, other: &str, l: &AbsVal, r: &AbsVal) -> Result<(), EvalError> {
+fn eq_pair(name: &str, other: &str, l: &Slot, r: &Slot) -> Result<(), EvalError> {
     match (l, r) {
-        (AbsVal::Unknown, _) | (_, AbsVal::Unknown) => Err(EvalError::Undecidable(format!(
-            "Invariant eq_field on `{name}`: a side is Unknown"
-        ))),
-        (AbsVal::Absent, AbsVal::Absent) => Ok(()),
-        (AbsVal::Absent, _) | (_, AbsVal::Absent) => Err(EvalError::Fail(format!(
+        (Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)), _)
+        | (_, Slot::Unseen(_) | Slot::Present(Partial::Unseen(_))) => {
+            Err(EvalError::Undecidable(format!(
+                "Invariant eq_field on `{name}`: a side is unseen"
+            )))
+        }
+        (Slot::Absent, Slot::Absent) => Ok(()),
+        (Slot::Absent, _) | (_, Slot::Absent) => Err(EvalError::Fail(format!(
             "Invariant eq_field failed: one of `{name}` and `{other}` is absent"
         ))),
         _ => {
-            let read = |v: &AbsVal, at: &str| {
+            let read = |v: &Slot, at: &str| {
                 crate::absval::Value::of(v).map_err(|why| {
                     EvalError::Undecidable(format!("Invariant eq_field on `{at}`: {why}"))
                 })
@@ -672,21 +626,16 @@ fn all_of(answers: impl IntoIterator<Item = Result<(), EvalError>>) -> Result<()
 }
 
 fn eval_shape(ctx: &ValueCtx, field: &str, form: Form) -> Result<(), EvalError> {
-    let Some(val) = ctx.read(field) else {
-        return Err(EvalError::Undecidable(format!(
-            "Invariant shape: `{field}` unobserved"
-        )));
-    };
-    match (form, val) {
-        (_, AbsVal::Unknown) => Err(EvalError::Undecidable(format!(
-            "Invariant shape: `{field}` Unknown"
-        ))),
-        (_, AbsVal::Absent) => Err(EvalError::Fail(format!(
+    match (form, ctx.read(field)) {
+        (_, Slot::Unseen(_) | Slot::Present(Partial::Unseen(_))) => Err(EvalError::Undecidable(
+            format!("Invariant shape: `{field}` unseen"),
+        )),
+        (_, Slot::Absent) => Err(EvalError::Fail(format!(
             "Invariant shape failed: `{field}` is absent"
         ))),
-        (Form::Scalar, AbsVal::Known(_) | AbsVal::OneOf(_)) => Ok(()),
-        (Form::Array, AbsVal::Array(_)) => Ok(()),
-        (Form::Record, AbsVal::Record(_) | AbsVal::Whole(_)) => Ok(()),
+        (Form::Scalar, Slot::Present(Partial::Scalar(_))) => Ok(()),
+        (Form::Array, Slot::Present(Partial::List(_))) => Ok(()),
+        (Form::Record, Slot::Present(Partial::Object(_))) => Ok(()),
         (Form::Scalar, _) => Err(EvalError::Fail(format!(
             "Invariant shape failed: `{field}` is not scalar"
         ))),
@@ -704,12 +653,7 @@ fn eval_refine(
     field: &str,
     r: &crate::ir::RefineFn,
 ) -> Result<(), EvalError> {
-    let Some(val) = ctx.read(field) else {
-        return Err(EvalError::Undecidable(format!(
-            "Invariant refine: `{field}` unobserved"
-        )));
-    };
-    r.run(val).map_err(|e| match e {
+    r.run(ctx.read(field)).map_err(|e| match e {
         crate::absval::ApplyErr::Fail(m) => {
             EvalError::Fail(format!("Invariant refine failed: `{field}` {m}"))
         }
@@ -720,29 +664,24 @@ fn eval_refine(
 }
 
 fn eval_one_of(ctx: &ValueCtx, field: &str, allowed: &[String]) -> Result<(), EvalError> {
-    let Some(val) = ctx.read(field) else {
-        return Err(EvalError::Undecidable(format!(
-            "Invariant oneOf: `{field}` unobserved"
-        )));
-    };
-    eval_one_of_val(field, allowed, val)
+    eval_one_of_slot(field, allowed, ctx.read(field))
 }
 
-fn eval_one_of_val(field: &str, allowed: &[String], val: &AbsVal) -> Result<(), EvalError> {
-    match val {
-        AbsVal::Absent => Err(EvalError::Fail(format!(
+fn eval_one_of_slot(field: &str, allowed: &[String], slot: &Slot) -> Result<(), EvalError> {
+    match slot {
+        Slot::Absent => Err(EvalError::Fail(format!(
             "Invariant oneOf failed: `{field}` is absent (not in {allowed:?})"
         ))),
-        AbsVal::Unknown => Err(EvalError::Undecidable(format!(
-            "Invariant oneOf on `{field}`: value Unknown"
-        ))),
-        AbsVal::Record(_) | AbsVal::Whole(_) => Err(EvalError::Fail(format!(
+        Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => Err(EvalError::Undecidable(
+            format!("Invariant oneOf on `{field}`: value unseen"),
+        )),
+        Slot::Present(Partial::Object(_)) => Err(EvalError::Fail(format!(
             "Invariant oneOf failed: `{field}` is a record"
         ))),
-        AbsVal::Array(xs) => {
+        Slot::Present(Partial::List(xs)) => {
             let mut und = None;
             for x in xs {
-                match eval_one_of_val(field, allowed, x) {
+                match eval_one_of_slot(field, allowed, x) {
                     Ok(()) => {}
                     Err(EvalError::Fail(m)) => return Err(EvalError::Fail(m)),
                     Err(e) => und = Some(e),
@@ -754,7 +693,7 @@ fn eval_one_of_val(field: &str, allowed: &[String], val: &AbsVal) -> Result<(), 
             }
         }
         // The set is of strings: `5` is not the `"5"` that spells it.
-        AbsVal::Known(s) => {
+        Slot::Present(Partial::Scalar(s)) => {
             if allowed.iter().any(|a| s.is_str(a)) {
                 Ok(())
             } else {
@@ -763,39 +702,28 @@ fn eval_one_of_val(field: &str, allowed: &[String], val: &AbsVal) -> Result<(), 
                 )))
             }
         }
-        AbsVal::OneOf(set) => {
-            for s in set {
-                if !allowed.iter().any(|a| a == s) {
-                    return Err(EvalError::Fail(format!(
-                        "Invariant oneOf failed: `{field}` can be {s:?} not in {allowed:?}"
-                    )));
-                }
-            }
-            Ok(())
-        }
     }
 }
 
 fn eval_unique(ctx: &ValueCtx, field: &str) -> Result<(), EvalError> {
-    let Some(val) = ctx.read(field) else {
-        return Err(EvalError::Undecidable(format!(
-            "Invariant unique: `{field}` unobserved"
-        )));
-    };
-    match val {
-        AbsVal::Unknown => Err(EvalError::Undecidable(format!(
-            "Invariant unique on `{field}`: value Unknown"
-        ))),
-        AbsVal::Absent => Err(EvalError::Fail(format!(
+    match ctx.read(field) {
+        Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => Err(EvalError::Undecidable(
+            format!("Invariant unique: `{field}` unseen"),
+        )),
+        Slot::Absent => Err(EvalError::Fail(format!(
             "Invariant unique failed: `{field}` is absent"
         ))),
-        AbsVal::Known(_) | AbsVal::OneOf(_) | AbsVal::Record(_) | AbsVal::Whole(_) => Ok(()),
-        AbsVal::Array(xs) => {
-            let mut seen: Vec<&crate::absval::Atom> = Vec::new();
-            let mut und = false;
+        Slot::Present(Partial::Scalar(_) | Partial::Object(_)) => Ok(()),
+        Slot::Present(Partial::List(xs)) => {
+            // Pass is a claim about every item. An item this rule cannot
+            // compare (Unseen, an object, a list, an Absent) is not skipped:
+            // it leaves the list Undecidable. A Known duplicate is a Fail
+            // wherever it stands.
+            let mut seen: Vec<&Atom> = Vec::new();
+            let mut und: Option<&'static str> = None;
             for x in xs {
                 match x {
-                    AbsVal::Known(s) => {
+                    Slot::Present(Partial::Scalar(s)) => {
                         if seen.contains(&s) {
                             return Err(EvalError::Fail(format!(
                                 "Invariant unique failed: `{field}` duplicates {s:?}"
@@ -803,95 +731,72 @@ fn eval_unique(ctx: &ValueCtx, field: &str) -> Result<(), EvalError> {
                         }
                         seen.push(s);
                     }
-                    AbsVal::Unknown => und = true,
-                    _ => {}
+                    Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => {
+                        und = und.or(Some("element unseen"))
+                    }
+                    Slot::Present(Partial::Object(_)) => {
+                        und = und.or(Some("a record item is not compared"))
+                    }
+                    Slot::Present(Partial::List(_)) => {
+                        und = und.or(Some("a list item is not compared"))
+                    }
+                    Slot::Absent => und = und.or(Some("an absent item is not compared")),
                 }
             }
-            if und {
-                Err(EvalError::Undecidable(format!(
-                    "Invariant unique on `{field}`: element Unknown"
-                )))
-            } else {
-                Ok(())
+            match und {
+                Some(why) => Err(EvalError::Undecidable(format!(
+                    "Invariant unique on `{field}`: {why}"
+                ))),
+                None => Ok(()),
             }
         }
     }
 }
 
-fn excluded(ctx: &ValueCtx, field: &str, lit: &str) -> bool {
-    ctx.excluded
-        .get(field)
-        .map(|s| s.contains(lit))
-        .unwrap_or(false)
-}
-
-/// A predicate's reading of one resolved place. All readers resolve alike:
-/// this is the same dotted resolution comparisons use, so a predicate reads
-/// `pre.state` through a joined record. A `OneOf` that top-level path
-/// splitting could not reach (inside a record) is decided only when every
-/// member agrees — a mixed set is never guessed.
 fn pred_scalar(
     field: &str,
     what: &str,
-    v: &AbsVal,
-    atom_fits: impl Fn(&crate::absval::Atom) -> bool,
-    member_fits: impl Fn(&str) -> bool,
+    slot: &Slot,
+    atom_fits: impl Fn(&Atom) -> bool,
+    except_fits: impl Fn(&std::collections::BTreeSet<String>) -> Option<bool>,
 ) -> Result<bool, EvalError> {
-    match v {
-        AbsVal::Absent => Ok(false),
-        AbsVal::Unknown | AbsVal::Array(_) | AbsVal::Record(_) | AbsVal::Whole(_) => Err(
-            EvalError::Undecidable(format!("Predicate {field}{what}: not a known scalar")),
-        ),
-        AbsVal::Known(s) => Ok(atom_fits(s)),
-        AbsVal::OneOf(set) => {
-            let fits = set.iter().filter(|s| member_fits(s)).count();
-            if fits == set.len() {
-                Ok(true)
-            } else if fits == 0 {
-                Ok(false)
-            } else {
-                Err(EvalError::Undecidable(format!(
-                    "Predicate {field}{what}: can be several values, and they disagree"
-                )))
-            }
-        }
+    match slot {
+        Slot::Absent => Ok(false),
+        Slot::Unseen(ex) | Slot::Present(Partial::Unseen(ex)) => match except_fits(ex) {
+            Some(b) => Ok(b),
+            None => Err(EvalError::Undecidable(format!(
+                "Predicate {field}{what}: unseen"
+            ))),
+        },
+        Slot::Present(Partial::List(_) | Partial::Object(_)) => Err(EvalError::Undecidable(
+            format!("Predicate {field}{what}: not a known scalar"),
+        )),
+        Slot::Present(Partial::Scalar(s)) => Ok(atom_fits(s)),
     }
 }
 
 fn eval_predicate(ctx: &ValueCtx, pred: &Predicate) -> Result<bool, EvalError> {
     match pred {
-        Predicate::Eq { field, lit } => match resolve_path(ctx, field) {
-            Resolved::Unobserved if excluded(ctx, field, lit) => Ok(false),
-            Resolved::Unobserved => Err(EvalError::Undecidable(format!(
-                "Predicate {field}=={lit:?}: unobserved"
-            ))),
-            Resolved::Val(v) => pred_scalar(
-                field,
-                &format!("=={lit:?}"),
-                &v,
-                |s| s.is_str(lit),
-                |m| m == lit,
-            ),
-        },
-        Predicate::In { field, lits } => match resolve_path(ctx, field) {
-            Resolved::Unobserved if lits.iter().all(|l| excluded(ctx, field, l)) => Ok(false),
-            Resolved::Unobserved => Err(EvalError::Undecidable(format!(
-                "Predicate {field} in {lits:?}: unobserved"
-            ))),
-            Resolved::Val(v) => pred_scalar(
-                field,
-                &format!(" in {lits:?}"),
-                &v,
-                |s| lits.iter().any(|l| s.is_str(l)),
-                |m| lits.iter().any(|l| l == m),
-            ),
-        },
+        Predicate::Eq { field, lit } => pred_scalar(
+            field,
+            &format!("=={lit:?}"),
+            &resolve_path(ctx, field),
+            |s| s.is_str(lit),
+            |ex| ex.contains(lit).then_some(false),
+        ),
+        Predicate::In { field, lits } => pred_scalar(
+            field,
+            &format!(" in {lits:?}"),
+            &resolve_path(ctx, field),
+            |s| lits.iter().any(|l| s.is_str(l)),
+            |ex| lits.iter().all(|l| ex.contains(l)).then_some(false),
+        ),
         Predicate::Defined { field } => match resolve_path(ctx, field) {
-            Resolved::Unobserved => Err(EvalError::Undecidable(format!(
+            Slot::Unseen(_) => Err(EvalError::Undecidable(format!(
                 "Predicate {field} defined: unobserved"
             ))),
-            Resolved::Val(AbsVal::Absent) => Ok(false),
-            Resolved::Val(_) => Ok(true),
+            Slot::Absent => Ok(false),
+            Slot::Present(_) => Ok(true),
         },
         // Three-valued, and blind to order: one `false` settles an `and`, one
         // `true` settles an `or`, on whichever side the unread part stands.
@@ -928,38 +833,36 @@ fn eval_walk(
     site: Option<&str>,
 ) -> CheckReport {
     // The walked slot resolves like every other reader.
-    let resolved = match ctx.read(field) {
-        Some(v) => Some(v.clone()),
-        None => match resolve_path(ctx, field) {
-            Resolved::Val(v) => Some(v),
-            Resolved::Unobserved => None,
-        },
+    let resolved = if ctx.root.fields.contains_key(field) {
+        ctx.read(field).clone()
+    } else {
+        resolve_path(ctx, field)
     };
-    let Some(val) = resolved.as_ref() else {
-        let mut r = CheckReport::default();
-        push_eval(
-            &mut r,
-            inner,
-            field,
-            site,
-            Err(EvalError::Undecidable(format!(
-                "nested `{}`: `{field}` unobserved",
-                inner.name
-            ))),
-        );
-        return r;
-    };
-    eval_walk_val(field, val, inner, site)
+    eval_walk_val(field, &resolved, inner, site)
 }
 
 fn eval_walk_val(
     path: &str,
-    val: &AbsVal,
+    slot: &Slot,
     inner: &Schema,
     site: Option<&str>,
 ) -> CheckReport {
-    match val {
-        AbsVal::Absent => {
+    match slot {
+        Slot::Unseen(_) => {
+            let mut r = CheckReport::default();
+            push_eval(
+                &mut r,
+                inner,
+                path,
+                site,
+                Err(EvalError::Undecidable(format!(
+                    "nested `{}`: `{path}` unobserved",
+                    inner.name
+                ))),
+            );
+            r
+        }
+        Slot::Absent => {
             let mut r = CheckReport::default();
             push_eval(
                 &mut r,
@@ -973,7 +876,7 @@ fn eval_walk_val(
             );
             r
         }
-        AbsVal::Unknown => {
+        Slot::Present(Partial::Unseen(_)) => {
             let mut r = CheckReport::default();
             push_eval(
                 &mut r,
@@ -981,28 +884,27 @@ fn eval_walk_val(
                 path,
                 site,
                 Err(EvalError::Undecidable(format!(
-                    "nested `{}` on `{path}`: Unknown",
+                    "nested `{}` on `{path}`: unseen",
                     inner.name
                 ))),
             );
             r
         }
-        AbsVal::Record(map) | AbsVal::Whole(map) => {
+        Slot::Present(Partial::Object(obj)) => {
             let sub = ValueCtx {
-                values: map.clone(),
-                whole: matches!(val, AbsVal::Whole(_)),
-                ..ValueCtx::default()
+                root: obj.clone(),
+                wire: Default::default(),
             };
             prefix_report(path, eval_schema(inner, &sub, site))
         }
-        AbsVal::Array(xs) => {
+        Slot::Present(Partial::List(xs)) => {
             let mut out = CheckReport::default();
             for (i, x) in xs.iter().enumerate() {
                 out.merge(eval_walk_val(&format!("{path}[{i}]"), x, inner, site));
             }
             out
         }
-        _ => {
+        Slot::Present(Partial::Scalar(_)) => {
             let mut r = CheckReport::default();
             push_eval(
                 &mut r,
@@ -1055,50 +957,6 @@ fn settled_by(ctx: &ValueCtx, parts: &[Predicate], settles: bool) -> Result<bool
         }
     }
     unread.map_or(Ok(!settles), Err)
-}
-
-/// Path split. A `OneOf` photo is several paths, and a predicate reads one
-/// path at a time: every field `pred` compares, wherever it sits under
-/// `and` / `or` / `not`, is bound to each of its values in turn. Reading the
-/// set as one value is the union the law forbids — `not` would then skip a
-/// path that really runs.
-fn paths(ctx: &ValueCtx, pred: &Predicate) -> Vec<ValueCtx> {
-    let mut fields = std::collections::BTreeSet::new();
-    compared_fields(pred, &mut fields);
-    let mut out = vec![ctx.clone()];
-    for field in fields {
-        let Some(AbsVal::OneOf(set)) = ctx.read(field) else {
-            continue;
-        };
-        out = out
-            .iter()
-            .flat_map(|path| {
-                set.iter().map(move |value| {
-                    let mut path = path.clone();
-                    path.values
-                        .insert(field.to_string(), AbsVal::known(value.clone()));
-                    path
-                })
-            })
-            .collect();
-    }
-    out
-}
-
-/// Fields whose **value** the predicate reads. `Defined` reads presence only.
-fn compared_fields<'a>(pred: &'a Predicate, out: &mut std::collections::BTreeSet<&'a str>) {
-    match pred {
-        Predicate::Eq { field, .. } | Predicate::In { field, .. } => {
-            out.insert(field);
-        }
-        Predicate::Defined { .. } => {}
-        Predicate::And(xs) | Predicate::Or(xs) => {
-            for x in xs {
-                compared_fields(x, out);
-            }
-        }
-        Predicate::Not(x) => compared_fields(x, out),
-    }
 }
 
 /// Painted spans must sit on the tape and not overlap. Holes are padding.

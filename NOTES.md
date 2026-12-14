@@ -361,6 +361,10 @@ that Tiny does not need one.
 | `Record` | a record whose *seen* fields match; other fields may exist |
 | `Whole` | a record whose fields match, and there are no others |
 
+**Update:** the `OneOf` row is gone. A test that names several values now
+splits the path, one photo per value (DESIGN, "Path split"), so no photo holds
+"one of these" and no reader has to unpack one.
+
 ### The two duties this gives every Eval rule
 
 - It says **Pass** → every value in γ(photo) is legal.

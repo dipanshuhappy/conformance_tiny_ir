@@ -139,6 +139,7 @@ Here the schema is a value, so even `#[refine(|s| …)]` closures run. The same
 ## More on the same struct
 
 Allowed strings: `#[enum_("hi", "bye")]`.  
+No duplicates in a list: `#[unique]` (on `Vec<T>`; a `None` is fine).  
 `Option<T>` may be missing unless `#[required_if(...)]` says otherwise.  
 A whole-string pattern is checked at **build time too**, because a pattern is data:
 

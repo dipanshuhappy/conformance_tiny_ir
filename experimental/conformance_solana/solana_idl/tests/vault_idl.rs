@@ -1,4 +1,4 @@
-use conformance_lang::{eval_schema, AbsVal, FindingKind, Schema};
+use conformance_lang::{eval_schema, FindingKind, Schema, Slot};
 use serde_json::Value;
 use solana_idl::{account_schema, IdlError};
 use solana_observe::observe_account;
@@ -39,7 +39,7 @@ fn vault_offsets() {
 fn vault_bytes_pass() {
     let (schema, codecs) = account_schema(&idl(), "Vault").unwrap();
     let ctx = observe_account(&schema, &codecs, &vault_bytes(VAULT_DISCRIMINATOR, 500));
-    assert_eq!(ctx.values["balance"], AbsVal::known("500"));
+    assert_eq!(ctx.read("balance"), &Slot::known("500"));
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -70,7 +70,7 @@ fn option_stops_fixed_layout() {
     bytes[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
     let ctx = observe_account(&schema, &codecs, &bytes);
     for name in ["tip", "count", "memo"] {
-        assert!(!ctx.values.contains_key(name), "{name} must stay unobserved");
+        assert!(!ctx.root.fields.contains_key(name), "{name} must stay unobserved");
     }
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.ok(), "{}", report.fail_summary());
@@ -106,7 +106,7 @@ fn signed_and_float_fields_decode_as_numbers() {
     bytes.extend_from_slice(&(-42i64).to_le_bytes());
     bytes.extend_from_slice(&0.5f32.to_le_bytes());
     let ctx = observe_account(&schema, &codecs, &bytes);
-    assert_eq!(ctx.values["delta"], AbsVal::known("-42"));
-    assert_eq!(ctx.values["ratio"], AbsVal::known("0.5"));
+    assert_eq!(ctx.read("delta"), &Slot::known("-42"));
+    assert_eq!(ctx.read("ratio"), &Slot::known("0.5"));
     assert!(eval_schema(&schema, &ctx, None).findings.is_empty());
 }

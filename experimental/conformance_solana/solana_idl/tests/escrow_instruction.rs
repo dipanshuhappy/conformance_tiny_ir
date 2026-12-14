@@ -139,8 +139,8 @@ fn signed_take_passes() {
         let spec = instruction_spec(&idl, "take").unwrap();
         let ctx = photo(&spec, &take(TAKE, true, true));
         assert_eq!(
-            ctx.values["data.amount"],
-            conformance_lang::AbsVal::known("70")
+            ctx.read("data.amount"),
+            &conformance_lang::Slot::known("70")
         );
         let report = eval_schema(&spec.schema, &ctx, None);
         // nothing fails; without the escrow's photo and the PDA step, the
@@ -356,10 +356,14 @@ fn has_one_match_passes_and_an_unattached_photo_cannot_tell() {
         "unobserved is not Fail: {:?}",
         report.findings
     );
-    assert!(report
-        .findings
-        .iter()
-        .any(|f| f.field == "accounts.escrow.maker" && f.message.contains("unobserved")));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.field == "accounts.escrow.maker" && f.message.contains("unobserved")),
+        "{:?}",
+        report.findings
+    );
 }
 
 /// Another instruction's photo does not wake this rule: the `when` gate reads
@@ -414,7 +418,7 @@ fn an_escrow_at_its_derived_address_passes_the_pda_rule() {
     // the ghost is there — under its writer's namespace, not a message name
     let ghost = solana_idl::pda_ns(&spec.pdas[0]).key("address");
     assert!(ghost.starts_with('#'), "{ghost}");
-    assert!(photo.values.contains_key(&ghost));
+    assert!(photo.root.fields.contains_key(&ghost));
 }
 
 #[test]
@@ -470,16 +474,19 @@ fn the_bump_walks_past_on_curve_hashes() {
 fn an_unreadable_seed_leaves_the_pda_rule_open() {
     let (spec, photo) = take_at([1; 32]); // wrong address on purpose
     let mut tampered = photo.clone();
-    if let Some(conformance_lang::AbsVal::Record(m)) = tampered.values.get_mut("accounts.maker") {
-        m.insert("pubkey".into(), conformance_lang::AbsVal::known("not-base58!"));
+    if let Some(conformance_lang::Slot::Present(conformance_lang::Partial::Object(m))) =
+        tampered.root.fields.get_mut("accounts.maker")
+    {
+        m.fields
+            .insert("pubkey".into(), conformance_lang::Slot::known("not-base58!"));
     } else {
         panic!("the photo shape changed");
     }
     let ghost = solana_idl::pda_ns(&spec.pdas[0]).key("address");
-    tampered.values.remove(&ghost);
+    tampered.root.fields.remove(&ghost);
     let rederived = solana_idl::observe_pdas(&spec, tampered);
     assert!(
-        !rederived.values.contains_key(&ghost),
+        !rederived.root.fields.contains_key(&ghost),
         "an unreadable seed must not derive an address"
     );
     let report = eval_schema(&spec.schema, &rederived, None);

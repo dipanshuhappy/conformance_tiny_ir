@@ -51,10 +51,10 @@ fn schema(name: &str, fields: Vec<Field>) -> Schema {
 
 /// Read one decimal-string field out of a joined part.
 fn read_u64(ctx: &ValueCtx, part: &str, member: &str) -> Option<u64> {
-    use conformance_lang::{AbsVal, Atom};
-    match ctx.values.get(part)? {
-        AbsVal::Whole(m) | AbsVal::Record(m) => match m.get(member)? {
-            AbsVal::Known(Atom::Str(s)) => s.parse().ok(),
+    use conformance_lang::{Atom, Partial, Slot};
+    match ctx.read(part) {
+        Slot::Present(Partial::Object(m)) => match m.read(member) {
+            Slot::Present(Partial::Scalar(Atom::Str(s))) => s.parse().ok(),
             _ => None,
         },
         _ => None,

@@ -1,6 +1,6 @@
 //! SPL Token `Mint` (82 bytes) and `Multisig` (355 bytes).
 
-use conformance_lang::{eval_schema, AbsVal};
+use conformance_lang::{eval_schema, Slot};
 use solana_observe::observe_account;
 use solana_observe::spl::{mint_schema, multisig_schema, MINT_LEN, MULTISIG_LEN};
 
@@ -20,13 +20,13 @@ fn initialized_mint_passes() {
     let (schema, codecs) = mint_schema();
     let ctx = observe_account(&schema, &codecs, &mint_bytes(1_000_000, 6, 1));
     assert_eq!(
-        ctx.values["mint_authority"],
-        AbsVal::known(bs58::encode([0x05u8; 32]).into_string())
+        ctx.read("mint_authority"),
+        &Slot::known(bs58::encode([0x05u8; 32]).into_string())
     );
-    assert_eq!(ctx.values["supply"], AbsVal::known("1000000"));
-    assert_eq!(ctx.values["decimals"], AbsVal::known("6"));
-    assert_eq!(ctx.values["is_initialized"], AbsVal::known("true"));
-    assert_eq!(ctx.values["freeze_authority"], AbsVal::Absent);
+    assert_eq!(ctx.read("supply"), &Slot::known("1000000"));
+    assert_eq!(ctx.read("decimals"), &Slot::known("6"));
+    assert_eq!(ctx.read("is_initialized"), &Slot::known("true"));
+    assert_eq!(ctx.read("freeze_authority"), &Slot::Absent);
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -54,7 +54,7 @@ fn uninitialized_mint_fails_on_is_initialized() {
 fn mint_bool_byte_two_is_unknown() {
     let (schema, codecs) = mint_schema();
     let ctx = observe_account(&schema, &codecs, &mint_bytes(1, 6, 2));
-    assert_eq!(ctx.values["is_initialized"], AbsVal::Unknown);
+    assert_eq!(ctx.read("is_initialized"), &Slot::unknown());
     assert!(eval_schema(&schema, &ctx, None).ok());
 }
 
@@ -74,8 +74,8 @@ fn two_of_three_multisig_passes() {
     let (schema, codecs) = multisig_schema();
     let ctx = observe_account(&schema, &codecs, &multisig_bytes(2, 3, 1));
     // counts are numbers: they enter an order
-    assert_eq!(ctx.values["m"], AbsVal::num(2.0));
-    assert_eq!(ctx.values["n"], AbsVal::num(3.0));
+    assert_eq!(ctx.read("m"), &Slot::num(2.0));
+    assert_eq!(ctx.read("n"), &Slot::num(3.0));
     let report = eval_schema(&schema, &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }

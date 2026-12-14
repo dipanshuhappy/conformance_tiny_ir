@@ -28,7 +28,7 @@
 //! enumeration). An omitted account undercounts the sum, so "Pass" here means
 //! "solvent over the accounts provided" — Unobserved is not completeness.
 
-use conformance_lang::{ge_field, AbsVal, Atom, Fact, GhostNs, Schema, ValueCtx};
+use conformance_lang::{ge_field, Atom, Fact, GhostNs, Partial, Schema, Slot, ValueCtx};
 use solana_observe::{account_field, observe_account, path_field, Codec, Codecs};
 
 /// The namespace of the solvency fold: writer-derived, so no message field
@@ -90,8 +90,8 @@ pub fn observe_open_orders(bytes: &[u8]) -> ValueCtx {
 /// Read one decoded number from a photo, or `None` if it was not seated as a
 /// known number (Unknown / Absent / unobserved).
 fn num(ctx: &ValueCtx, field: &str) -> Option<f64> {
-    match ctx.values.get(field) {
-        Some(AbsVal::Known(Atom::Num(n))) => Some(*n),
+    match ctx.read(field) {
+        Slot::Present(Partial::Scalar(Atom::Num(n))) => Some(*n),
         _ => None,
     }
 }

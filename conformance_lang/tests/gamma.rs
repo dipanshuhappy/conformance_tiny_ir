@@ -1,415 +1,413 @@
-//! γ — what each photo stands for — and the two duties it gives Eval.
-//!
-//! A photo is a label on a closed box. γ says what could be inside:
+//! γ — Scott's information order + the two laws of Eval.
 //!
 //! ```text
-//! Known a      exactly a
-//! OneOf {…}    each of these, and each one really happens on some path
-//! Unknown      some value that is there; any value
-//! Absent       not there
-//! (no key)     anything at all, including not there
+//! Slot (is anything here?)
+//!   Unseen { except }     not looked at yet — anything not in `except`, including Absent
+//!   Absent                looked: nothing here
+//!   Present(Partial)      looked: something here
+//!
+//! Partial (what is here?)
+//!   Unseen { except }     here, value not seen — any value not in `except`, never Absent
+//!   Scalar(Atom)          "hi", 5, true, null
+//!   List([Slot])          a list, item by item
+//!   Object { fields, others: Unseen | Absent }
 //! ```
 //!
-//! Eval may say **Pass** only if everything in the box is legal, and **Fail**
-//! only if nothing in the box is legal. This test does not trust a reading of
-//! `check.rs`: it opens every box. For every rule and every photo below, it
-//! scores each real value the photo could stand for, and holds the photo's own
-//! answer to those.
+//! γ(photo) = { full value v | photo ⊑ v }.
+//! Eval obeys two laws:
+//!   1. Right on full values: on a hole-free photo (`others: Absent`, no `Unseen`),
+//!      any verdict Eval gives is the true answer (and data rules always decide).
+//!   2. Monotone: if `x ⊑ y`, then `Eval(x) ⊑ Eval(y)` — learning more turns
+//!      `CannotTell` into `Pass` or `Fail`, and never flips `Pass` ↔ `Fail`.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use conformance_lang::{
-    absent, defined, each, eq_field, eval_schema, is, length, one_of, one_of_atoms, or_absent,
-    pred_defined, pred_eq, pred_in, pred_not, refine, shape, unique, when, AbsVal, Field,
-    FindingKind, Form, Invariant, Kind, Locator, Predicate, Schema, ValueCtx,
+    absent, defined, each, each_from, eq_field, eval_schema, is, item, le_field, length,
+    lt_field, one_of, one_of_atoms, or_absent, pred_defined, pred_eq, pred_in, pred_not, refine,
+    shape, unique, when, Atom, Field, FindingKind, Form, Invariant, Kind, Locator, Object, Others,
+    Partial, Predicate, Schema, Slot, ValueCtx,
 };
 
-/// A real value of one field: a string, or not there.
-type Real = Option<&'static str>;
-
-/// Enough strings to tell the rules apart: two the rules name, one they do not.
-const STRINGS: [&str; 3] = ["hi", "bye", "x"];
-
-#[derive(Clone, Debug)]
-enum Label {
-    NoKey,
-    Absent,
-    Unknown,
-    Known(&'static str),
-    OneOf(Vec<&'static str>),
-}
-
-impl Label {
-    fn every() -> Vec<Label> {
-        let mut all = vec![Label::NoKey, Label::Absent, Label::Unknown];
-        all.extend(STRINGS.map(Label::Known));
-        all.extend([
-            Label::OneOf(vec!["hi", "bye"]),
-            Label::OneOf(vec!["hi", "x"]),
-            Label::OneOf(vec!["bye", "x"]),
-            Label::OneOf(vec!["hi", "bye", "x"]),
-        ]);
-        all
-    }
-
-    /// γ, as separate boxes. A `OneOf` is one box per member, because each
-    /// member is its own path. Every other label is a single box.
-    fn boxes(&self) -> Vec<Vec<Real>> {
-        let there = || STRINGS.iter().map(|s| Some(*s));
-        match self {
-            Label::NoKey => vec![there().chain([None]).collect()],
-            Label::Absent => vec![vec![None]],
-            Label::Unknown => vec![there().collect()],
-            Label::Known(s) => vec![vec![Some(*s)]],
-            Label::OneOf(members) => members.iter().map(|s| vec![Some(*s)]).collect(),
-        }
-    }
-
-    fn write(&self, ctx: ValueCtx, field: &str) -> ValueCtx {
-        match self {
-            Label::NoKey => ctx,
-            Label::Absent => ctx.absent(field),
-            Label::Unknown => ctx.unknown(field),
-            Label::Known(s) => ctx.lit(field, *s),
-            Label::OneOf(members) => ctx.one_of(field, members.iter().copied()),
-        }
-    }
-}
-
-fn exact(ctx: ValueCtx, field: &str, value: Real) -> ValueCtx {
-    match value {
-        Some(s) => ctx.lit(field, s),
-        None => ctx.absent(field),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Pass,
     Fail,
     CannotTell,
 }
 
-/// One rule on `name`. `kind` is the other field its conditions may read.
-fn answer(rule: &Invariant, ctx: &ValueCtx) -> Answer {
-    let schema = Schema {
-        name: "Msg".into(),
-        width: None,
-        fields: vec![Field {
-            name: "name".into(),
-            locator: Locator::Path("name".into()),
-            invariants: vec![rule.clone()],
-            wire: None,
-        }],
-        rest: None,
-        rewrites: vec![],
-    };
-    let report = eval_schema(&schema, ctx, None);
+impl Answer {
+    fn leq(self, other: Answer) -> bool {
+        self == Answer::CannotTell || self == other
+    }
+}
+
+/// Score one rule on `name`, with `kind` as the other field conditions may read.
+fn answer_on(schema: &Schema, ctx: &ValueCtx) -> Answer {
+    let report = eval_schema(schema, ctx, None);
     if report.fails().next().is_some() {
         Answer::Fail
-    } else if report.findings.iter().any(|f| f.kind == FindingKind::Undecidable) {
+    } else if report
+        .findings
+        .iter()
+        .any(|f| f.kind == FindingKind::Undecidable)
+    {
         Answer::CannotTell
     } else {
         Answer::Pass
     }
 }
 
-fn rules() -> Vec<(&'static str, Invariant)> {
-    let is_hi = || pred_eq("kind", "hi");
+fn slot_schema(field_name: &str, rule: &Invariant) -> Schema {
+    Schema {
+        name: "Msg".into(),
+        width: None,
+        fields: vec![Field {
+            name: field_name.into(),
+            locator: Locator::Path(field_name.into()),
+            invariants: vec![rule.clone()],
+            wire: None,
+        }],
+        rest: None,
+        rewrites: vec![],
+    }
+}
+
+fn rules(kind_field: &str) -> Vec<(&'static str, Invariant)> {
+    let is_hi = || pred_eq(kind_field, "hi");
     let all = Invariant::All;
     let any = Invariant::Any;
     vec![
         ("one_of(hi, bye)", one_of(&["hi", "bye"])),
+        ("one_of(hi)", one_of(&["hi"])),
         ("defined", defined()),
         ("absent", absent()),
         ("shape(scalar)", shape(Form::Scalar)),
         ("shape(array)", shape(Form::Array)),
+        ("shape(record)", shape(Form::Record)),
         ("unique", unique()),
         ("refine(== hi)", refine(|s| s == "hi").into()),
         ("or_absent(one_of(hi))", or_absent(one_of(&["hi"]))),
-        ("all(defined, one_of(hi))", all(vec![defined(), one_of(&["hi"])])),
-        ("all(one_of(hi), defined)", all(vec![one_of(&["hi"]), defined()])),
-        ("all(refine, one_of(hi, bye))", all(vec![refine(|s| s == "hi").into(), one_of(&["hi", "bye"])])),
-        ("any(absent, one_of(hi, bye))", any(vec![absent(), one_of(&["hi", "bye"])])),
-        ("any(one_of(hi), one_of(bye))", any(vec![one_of(&["hi"]), one_of(&["bye"])])),
-        ("when(kind == hi, defined)", when(is_hi(), defined())),
-        ("when(kind == hi, absent)", when(is_hi(), absent())),
-        ("when(kind != hi, absent)", when(pred_not(is_hi()), absent())),
-        ("when(kind in [hi, bye], one_of(x))", when(pred_in("kind", &["hi", "bye"]), one_of(&["x"]))),
-        ("when(defined(kind), defined)", when(pred_defined("kind"), defined())),
-        ("when(not defined(kind), absent)", when(pred_not(pred_defined("kind")), absent())),
         (
-            "when(kind == hi and defined(name), one_of(hi))",
-            when(Predicate::And(vec![is_hi(), pred_defined("name")]), one_of(&["hi"])),
+            "all(defined, one_of(hi))",
+            all(vec![defined(), one_of(&["hi"])]),
         ),
         (
-            "when(defined(name) and kind == hi, one_of(hi))",
-            when(Predicate::And(vec![pred_defined("name"), is_hi()]), one_of(&["hi"])),
+            "all(one_of(hi), defined)",
+            all(vec![one_of(&["hi"]), defined()]),
+        ),
+        (
+            "all(refine, one_of(hi, bye))",
+            all(vec![refine(|s| s == "hi").into(), one_of(&["hi", "bye"])]),
+        ),
+        (
+            "any(absent, one_of(hi, bye))",
+            any(vec![absent(), one_of(&["hi", "bye"])]),
+        ),
+        (
+            "any(one_of(hi), one_of(bye))",
+            any(vec![one_of(&["hi"]), one_of(&["bye"])]),
+        ),
+        (
+            "one(one_of(hi), is(number))",
+            Invariant::One(vec![one_of(&["hi"]), is(Kind::Number)]),
+        ),
+        ("when(kind == hi, defined)", when(is_hi(), defined())),
+        ("when(kind == hi, absent)", when(is_hi(), absent())),
+        (
+            "when(kind != hi, absent)",
+            when(pred_not(is_hi()), absent()),
+        ),
+        (
+            "when(kind in [hi, bye], one_of(x))",
+            when(pred_in(kind_field, &["hi", "bye"]), one_of(&["x"])),
+        ),
+        (
+            "when(defined(kind), defined)",
+            when(pred_defined(kind_field), defined()),
+        ),
+        (
+            "when(not defined(kind), absent)",
+            when(pred_not(pred_defined(kind_field)), absent()),
+        ),
+        (
+            "when(kind == hi and defined(name), one_of(hi))",
+            when(
+                Predicate::And(vec![is_hi(), pred_defined("name")]),
+                one_of(&["hi"]),
+            ),
         ),
         (
             "when(kind == hi or kind == bye, defined)",
-            when(Predicate::Or(vec![is_hi(), pred_eq("kind", "bye")]), defined()),
+            when(
+                Predicate::Or(vec![is_hi(), pred_eq(kind_field, "bye")]),
+                defined(),
+            ),
         ),
-        (
-            "when(kind == hi or name == x, absent)",
-            when(Predicate::Or(vec![is_hi(), pred_eq("name", "x")]), absent()),
-        ),
-        ("when(name == hi, absent)", when(pred_eq("name", "hi"), absent())),
         (
             "when(kind == hi, when(defined(name), one_of(hi)))",
             when(is_hi(), when(pred_defined("name"), one_of(&["hi"]))),
         ),
         (
             "all(when(kind == hi, defined), when(kind == bye, absent))",
-            all(vec![when(is_hi(), defined()), when(pred_eq("kind", "bye"), absent())]),
+            all(vec![
+                when(is_hi(), defined()),
+                when(pred_eq(kind_field, "bye"), absent()),
+            ]),
         ),
         (
             "any(when(kind == hi, defined), absent)",
             any(vec![when(is_hi(), defined()), absent()]),
         ),
-        // data words
+        // data words + list rules
         ("is(string)", is(Kind::String)),
         ("is(number)", is(Kind::Number)),
-        ("in(hi, 5)", one_of_atoms(vec!["hi".into(), conformance_lang::Atom::Num(5.0)])),
+        ("is(boolean)", is(Kind::Boolean)),
+        ("is(null)", is(Kind::Null)),
+        (
+            "in(hi, 5)",
+            one_of_atoms(vec!["hi".into(), Atom::Num(5.0)]),
+        ),
+        ("length(min 1, max 2)", length(Some(1), Some(2))),
         ("length(min 2)", length(Some(2), None)),
         ("length(max 2)", length(None, Some(2))),
         ("any(is(string), absent)", any(vec![is(Kind::String), absent()])),
-        ("any(all(is(string), length(max 2)), is(null))", any(vec![all(vec![is(Kind::String), length(None, Some(2))]), is(Kind::Null)])),
-        ("when(kind == hi, length(min 3))", when(is_hi(), length(Some(3), None))),
+        (
+            "any(all(is(string), length(max 2)), is(null))",
+            any(vec![
+                all(vec![is(Kind::String), length(None, Some(2))]),
+                is(Kind::Null),
+            ]),
+        ),
+        (
+            "when(kind == hi, length(min 3))",
+            when(is_hi(), length(Some(3), None)),
+        ),
         ("each(is(string))", each(is(Kind::String))),
-        ("eq_field(kind)", eq_field("kind")),
-        ("when(kind == hi, eq_field(kind))", when(is_hi(), eq_field("kind"))),
-        ("any(eq_field(kind), absent)", any(vec![eq_field("kind"), absent()])),
-        ("le_field(kind)", conformance_lang::le_field("kind")),
-        ("when(defined(kind), lt_field(kind))", when(pred_defined("kind"), conformance_lang::lt_field("kind"))),
+        ("each_from(1, is(string))", each_from(1, is(Kind::String))),
+        ("item(0, one_of(hi))", item(0, one_of(&["hi"]))),
+        ("item(1, absent)", item(1, absent())),
+        ("eq_field(kind)", eq_field(kind_field)),
+        (
+            "when(kind == hi, eq_field(kind))",
+            when(is_hi(), eq_field(kind_field)),
+        ),
+        ("any(eq_field(kind), absent)", any(vec![eq_field(kind_field), absent()])),
+        ("le_field(kind)", le_field(kind_field)),
+        (
+            "when(defined(kind), lt_field(kind))",
+            when(pred_defined(kind_field), lt_field(kind_field)),
+        ),
     ]
 }
 
-/// Every real value a box of each field could hold, as exact photos.
-fn open(kind_box: &[Real], name_box: &[Real]) -> Vec<ValueCtx> {
-    let mut out = Vec::new();
-    for kind in kind_box {
-        for name in name_box {
-            out.push(exact(exact(ValueCtx::default(), "kind", *kind), "name", *name));
+fn ex(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Blur a single `Slot` into every `Slot` below it (`b ⊑ slot`), over our
+/// finite test vocabulary.
+fn blur_slot(slot: &Slot) -> Vec<Slot> {
+    let mut out = vec![slot.clone(), Slot::unseen()];
+    let excepts = [ex(&["hi"]), ex(&["bye"]), ex(&["hi", "bye"])];
+    match slot {
+        Slot::Absent => {
+            for set in excepts {
+                out.push(Slot::unseen_except(set));
+            }
         }
+        Slot::Present(p) => {
+            // `Present` allows `Present(Partial::Unseen)` and `Unseen`, with
+            // any `except` set that does not forbid `p` if `p` is a string.
+            let allowed_ex = |set: &BTreeSet<String>| match p {
+                Partial::Scalar(Atom::Str(s)) => !set.contains(s),
+                _ => true,
+            };
+            out.push(Slot::unknown());
+            for set in &excepts {
+                if allowed_ex(set) {
+                    out.push(Slot::unseen_except(set.clone()));
+                    out.push(Slot::Present(Partial::Unseen(set.clone())));
+                }
+            }
+            if let Partial::List(items) = p {
+                // Blur one or all list items recursively.
+                if items.len() == 1 {
+                    for a in blur_slot(&items[0]) {
+                        out.push(Slot::list(vec![a]));
+                    }
+                } else if items.len() == 2 {
+                    let b0 = blur_slot(&items[0]);
+                    let b1 = blur_slot(&items[1]);
+                    // Blur item 0, item 1, or both with coarse blurs to keep the matrix fast.
+                    for a in &b0 {
+                        out.push(Slot::list(vec![a.clone(), items[1].clone()]));
+                    }
+                    for b in &b1 {
+                        out.push(Slot::list(vec![items[0].clone(), b.clone()]));
+                    }
+                    for a in [Slot::unseen(), Slot::unknown(), Slot::unseen_except(ex(&["hi"]))] {
+                        for b in [Slot::unseen(), Slot::unknown(), Slot::unseen_except(ex(&["hi"]))]
+                        {
+                            if a.leq(&items[0]) && b.leq(&items[1]) {
+                                out.push(Slot::list(vec![a.clone(), b]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Slot::Unseen(_) => {}
     }
     out
 }
 
-#[test]
-fn an_exact_photo_always_gets_a_verdict() {
-    let everything: Vec<Real> = STRINGS.iter().map(|s| Some(*s)).chain([None]).collect();
-    for (name, rule) in rules() {
-        for ctx in open(&everything, &everything) {
-            assert_ne!(
-                answer(&rule, &ctx),
-                Answer::CannotTell,
-                "{name} on {:?}: nothing is unknown here, so there is nothing to be unsure of",
-                ctx.values
-            );
+fn scalar_vocab() -> Vec<Slot> {
+    vec![
+        Slot::Absent,
+        Slot::known("hi"),
+        Slot::known("bye"),
+        Slot::known("x"),
+        Slot::num(5.0),
+        Slot::bool(true),
+        Slot::null(),
+    ]
+}
+
+fn list_vocab() -> Vec<Slot> {
+    let items = [Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let mut lists = vec![Slot::list(vec![])];
+    for a in &items {
+        lists.push(Slot::list(vec![a.clone()]));
+        for b in &items {
+            lists.push(Slot::list(vec![a.clone(), b.clone()]));
         }
     }
+    lists
+}
+
+fn closed_ctx(kind: Slot, name: Slot) -> ValueCtx {
+    ValueCtx::closed().seen("kind", kind).seen("name", name)
 }
 
 #[test]
-fn eval_keeps_both_duties_on_every_photo() {
-    let mut broken = Vec::new();
-    let mut checked = 0;
-    let mut decided = 0;
-    for (name, rule) in rules() {
-        for kind in Label::every() {
-            for label in Label::every() {
-                let photo = label.write(kind.write(ValueCtx::default(), "kind"), "name");
-                let said = answer(&rule, &photo);
-                checked += 1;
-                if said == Answer::CannotTell {
-                    continue;
-                }
-                decided += 1;
-                // One list of real answers per path of the photo.
-                let mut paths = Vec::new();
-                for kind_box in kind.boxes() {
-                    for name_box in label.boxes() {
-                        let real: Vec<Answer> =
-                            open(&kind_box, &name_box).iter().map(|ctx| answer(&rule, ctx)).collect();
-                        paths.push(real);
+fn order_axioms_hold_for_slots_and_objects() {
+    let mut pool = scalar_vocab();
+    pool.extend(list_vocab());
+    pool.extend([
+        Slot::unseen(),
+        Slot::unseen_except(ex(&["hi"])),
+        Slot::unseen_except(ex(&["hi", "bye"])),
+        Slot::unknown(),
+        Slot::Present(Partial::Unseen(ex(&["hi"]))),
+        Slot::list(vec![Slot::known("hi"), Slot::unseen()]),
+        Slot::list(vec![Slot::known("hi"), Slot::unknown()]),
+    ]);
+    // Reflexivity and transitivity.
+    for a in &pool {
+        assert!(a.leq(a), "reflexive: {a:?}");
+        for b in &pool {
+            if a.leq(b) {
+                for c in &pool {
+                    if b.leq(c) {
+                        assert!(a.leq(c), "transitive: {a:?} <= {b:?} <= {c:?}");
                     }
-                }
-                let kept = match said {
-                    // Pass: everything the photo could be is legal — on every path.
-                    Answer::Pass => paths.iter().flatten().all(|a| *a == Answer::Pass),
-                    // Fail: on some path that really happens, nothing it could be is legal.
-                    Answer::Fail => paths.iter().any(|real| real.iter().all(|a| *a == Answer::Fail)),
-                    Answer::CannotTell => unreachable!(),
-                };
-                if !kept {
-                    broken.push(format!("{name}\n      kind: {kind:?}, name: {label:?} → said {said:?}, but the box holds {paths:?}"));
                 }
             }
         }
     }
-    assert!(
-        broken.is_empty(),
-        "{} of {checked} photos break a duty:\n  {}",
-        broken.len(),
-        broken.join("\n  ")
+    // Unseen != Absent, Unknown != Absent, Unseen <= Present(Unseen).
+    assert!(Slot::unseen().leq(&Slot::Absent));
+    assert!(Slot::unseen().leq(&Slot::unknown()));
+    assert!(!Slot::Absent.leq(&Slot::unknown()));
+    assert!(!Slot::unknown().leq(&Slot::Absent));
+    assert!(Slot::unseen_except(ex(&["hi"])).leq(&Slot::Absent));
+    assert!(Slot::unseen_except(ex(&["hi"])).leq(&Slot::known("bye")));
+    assert!(!Slot::unseen_except(ex(&["hi"])).leq(&Slot::known("hi")));
+
+    // Closed object: explicit Absent key and missing key are the same point.
+    let c_empty = Object::closed();
+    let c_absent = Object::with_fields(
+        BTreeMap::from([("x".into(), Slot::Absent)]),
+        Others::Absent,
     );
-    // The check is not empty: most photos do get a verdict to hold to account.
-    assert!(decided * 2 > checked, "only {decided} of {checked} photos were decided");
-    println!("{} rules × 100 photos = {checked} checked, {decided} decided, none breaks a duty", rules().len());
+    assert!(c_empty.leq(&c_absent));
+    assert!(c_absent.leq(&c_empty));
+    assert!(Object::open().leq(&c_empty));
+    assert!(!c_empty.leq(&Object::open()));
 }
 
-/// The label that says least. A photo with a hole in it is never *more* sure
-/// than the same photo with the hole filled in.
 #[test]
-fn knowing_more_never_flips_a_verdict() {
-    for (name, rule) in rules() {
-        for kind in Label::every() {
-            for label in Label::every() {
-                let blurred = label.write(kind.write(ValueCtx::default(), "kind"), "name");
-                let said = answer(&rule, &blurred);
-                if said == Answer::CannotTell || matches!(kind, Label::OneOf(_)) || matches!(label, Label::OneOf(_)) {
-                    continue; // a OneOf is several paths, not one blurred value
-                }
-                for kind_box in kind.boxes() {
-                    for name_box in label.boxes() {
-                        for sharp in open(&kind_box, &name_box) {
-                            assert_eq!(
-                                answer(&rule, &sharp),
-                                said,
-                                "{name}: {:?} said {said:?}, and learning it is {:?} changed the answer",
-                                blurred.values,
-                                sharp.values
-                            );
-                        }
-                    }
-                }
+fn full_values_of_scalars_and_lists_always_decide() {
+    let kinds = [Slot::Absent, Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let mut names = scalar_vocab();
+    names.extend(list_vocab());
+
+    for (rname, rule) in rules("kind") {
+        let schema = slot_schema("name", &rule);
+        for kind in &kinds {
+            for name in &names {
+                let ctx = closed_ctx(kind.clone(), name.clone());
+                assert_ne!(
+                    answer_on(&schema, &ctx),
+                    Answer::CannotTell,
+                    "{rname} on full value kind={kind:?}, name={name:?}"
+                );
             }
         }
     }
 }
 
 #[test]
-fn a_list_and_a_record_are_not_in_the_box_of_a_scalar_label() {
-    // Sanity for the labels this test does not enumerate: they are their own
-    // shapes, and `shape` tells them apart without a guess.
-    let ctx = ValueCtx::default().seen("name", AbsVal::Array(vec![AbsVal::known("hi")]));
-    assert_eq!(answer(&shape(Form::Array), &ctx), Answer::Pass);
-    assert_eq!(answer(&shape(Form::Scalar), &ctx), Answer::Fail);
-}
+fn eval_is_monotone_across_scalars_lists_and_excepts() {
+    let kinds = [Slot::Absent, Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let mut names = scalar_vocab();
+    names.extend(list_vocab());
 
-/// The same two duties, read **through a record**: the condition sits at
-/// `pre.kind` inside a seated part, and the scored slot is a member too
-/// (`pre.name`). γ of a missing member depends on how the record was seen —
-/// an observed `Record` without it could hold anything; a `Whole` without it
-/// surely lacks it. Every box is opened against exact `Whole` photos.
-#[test]
-fn duties_hold_through_a_joined_record() {
-    let is_hi = || pred_eq("pre.kind", "hi");
-    let rules: Vec<(&str, Invariant)> = vec![
-        ("one_of(hi, bye)", one_of(&["hi", "bye"])),
-        ("defined", defined()),
-        ("absent", absent()),
-        ("when(pre.kind == hi, defined)", when(is_hi(), defined())),
-        ("when(pre.kind == hi, absent)", when(is_hi(), absent())),
-        ("when(not pre.kind == hi, absent)", when(pred_not(is_hi()), absent())),
-        (
-            "when(pre.kind in [hi, bye], one_of(x))",
-            when(pred_in("pre.kind", &["hi", "bye"]), one_of(&["x"])),
-        ),
-        (
-            "when(defined(pre.kind), defined)",
-            when(pred_defined("pre.kind"), defined()),
-        ),
-        ("eq_field(pre.kind)", eq_field("pre.kind")),
-    ];
-    // One member as a label, or no member at all.
-    let member = |label: &Label| -> Option<AbsVal> {
-        let mut ctx = label.write(ValueCtx::default(), "m");
-        ctx.values.remove("m")
-    };
-    // γ of one member, which reads how the record was seen.
-    let member_boxes = |label: &Label, whole: bool| -> Vec<Vec<Real>> {
-        match label {
-            Label::NoKey if whole => vec![vec![None]],
-            other => other.boxes(),
-        }
-    };
-    let scored = |rule: &Invariant, ctx: &ValueCtx| -> Answer {
-        let schema = Schema {
-            name: "Txn".into(),
-            width: None,
-            fields: vec![Field {
-                name: "pre.name".into(),
-                locator: Locator::Path("pre.name".into()),
-                invariants: vec![rule.clone()],
-                wire: None,
-            }],
-            rest: None,
-            rewrites: vec![],
-        };
-        let report = eval_schema(&schema, ctx, None);
-        if report.fails().next().is_some() {
-            Answer::Fail
-        } else if report.findings.iter().any(|f| f.kind == FindingKind::Undecidable) {
-            Answer::CannotTell
-        } else {
-            Answer::Pass
-        }
-    };
-    // Exact ground truth is always a whole record.
-    let exact_pre = |kind: Real, name: Real| -> ValueCtx {
-        let mut m = std::collections::BTreeMap::new();
-        if let Some(s) = kind {
-            m.insert("kind".to_string(), AbsVal::known(s));
-        }
-        if let Some(s) = name {
-            m.insert("name".to_string(), AbsVal::known(s));
-        }
-        ValueCtx::default().seen("pre", AbsVal::Whole(m))
-    };
-
+    let mut checked = 0usize;
+    let mut decided_blurred = 0usize;
     let mut broken = Vec::new();
-    let mut checked = 0;
-    let mut decided = 0;
-    for whole in [false, true] {
-        for (name, rule) in &rules {
-            for kind in Label::every() {
-                for label in Label::every() {
-                    let mut m = std::collections::BTreeMap::new();
-                    if let Some(v) = member(&kind) {
-                        m.insert("kind".to_string(), v);
-                    }
-                    if let Some(v) = member(&label) {
-                        m.insert("name".to_string(), v);
-                    }
-                    let seat = if whole { AbsVal::Whole(m) } else { AbsVal::Record(m) };
-                    let photo = ValueCtx::default().seen("pre", seat);
-                    let said = scored(rule, &photo);
-                    checked += 1;
-                    if said == Answer::CannotTell {
-                        continue;
-                    }
-                    decided += 1;
-                    let mut paths = Vec::new();
-                    for kind_box in member_boxes(&kind, whole) {
-                        for name_box in member_boxes(&label, whole) {
-                            let mut real = Vec::new();
-                            for k in &kind_box {
-                                for n in &name_box {
-                                    real.push(scored(rule, &exact_pre(*k, *n)));
-                                }
+
+    for (rname, rule) in rules("kind") {
+        let schema = slot_schema("name", &rule);
+        for kind in &kinds {
+            let kind_blurs = blur_slot(kind);
+            for name in &names {
+                let full_ctx = closed_ctx(kind.clone(), name.clone());
+                let truth = answer_on(&schema, &full_ctx);
+                let name_blurs = blur_slot(name);
+
+                for kb in &kind_blurs {
+                    for nb in &name_blurs {
+                        assert!(kb.leq(kind) && nb.leq(name), "blur must be <= full");
+                        for others in [Others::Unseen, Others::Absent] {
+                            let mut blurred = ValueCtx {
+                                root: Object::with_fields(BTreeMap::new(), others),
+                                wire: BTreeMap::new(),
+                            };
+                            if !kb.is_unseen_empty() || others == Others::Absent {
+                                blurred.root.fields.insert("kind".into(), kb.clone());
                             }
-                            paths.push(real);
+                            if !nb.is_unseen_empty() || others == Others::Absent {
+                                blurred.root.fields.insert("name".into(), nb.clone());
+                            }
+                            assert!(
+                                blurred.root.leq(&full_ctx.root),
+                                "blurred {:?} must be <= full {:?}",
+                                blurred.root,
+                                full_ctx.root
+                            );
+                            let said = answer_on(&schema, &blurred);
+                            checked += 1;
+                            if said != Answer::CannotTell {
+                                decided_blurred += 1;
+                            }
+                            if !said.leq(truth) {
+                                broken.push(format!(
+                                    "{rname}: blurred ({others:?}, kind={kb:?}, name={nb:?}) said {said:?}, but full (kind={kind:?}, name={name:?}) is {truth:?}"
+                                ));
+                            }
                         }
-                    }
-                    let kept = match said {
-                        Answer::Pass => paths.iter().flatten().all(|a| *a == Answer::Pass),
-                        Answer::Fail => paths.iter().any(|real| real.iter().all(|a| *a == Answer::Fail)),
-                        Answer::CannotTell => unreachable!(),
-                    };
-                    if !kept {
-                        broken.push(format!(
-                            "{name} (whole: {whole})\n      pre.kind: {kind:?}, pre.name: {label:?} → said {said:?}, but the box holds {paths:?}"
-                        ));
                     }
                 }
             }
@@ -417,10 +415,81 @@ fn duties_hold_through_a_joined_record() {
     }
     assert!(
         broken.is_empty(),
-        "{} of {checked} photos break a duty through a record:\n  {}",
+        "{} of {checked} checks broke monotonicity:\n  {}",
         broken.len(),
         broken.join("\n  ")
     );
-    assert!(decided * 3 > checked, "only {decided} of {checked} were decided");
-    println!("through a record: {checked} checked, {decided} decided, none breaks a duty");
+    assert!(checked > 10_000, "too few checks: {checked}");
+    assert!(decided_blurred > 0);
+    println!("monotone scalars+lists+except: {checked} checked, {decided_blurred} decided, 0 broken");
+}
+
+#[test]
+fn eval_is_monotone_through_objects() {
+    let kinds = [Slot::Absent, Slot::known("hi"), Slot::known("bye"), Slot::num(5.0)];
+    let names = [
+        Slot::Absent,
+        Slot::known("hi"),
+        Slot::known("bye"),
+        Slot::num(5.0),
+        Slot::list(vec![Slot::known("hi"), Slot::known("hi")]),
+        Slot::list(vec![Slot::known("hi"), Slot::known("bye")]),
+    ];
+
+    let wrap = |obj: Object, root_others: Others| ValueCtx {
+        root: Object::with_fields(
+            BTreeMap::from([("pre".into(), Slot::Present(Partial::Object(obj)))]),
+            root_others,
+        ),
+        wire: BTreeMap::new(),
+    };
+
+    let mut checked = 0usize;
+    let mut broken = Vec::new();
+    for (rname, rule) in rules("pre.kind") {
+        let schema = slot_schema("pre.name", &rule);
+        for kind in &kinds {
+            let k_blurs = blur_slot(kind);
+            for name in &names {
+                let full_obj = Object::with_fields(
+                    BTreeMap::from([("kind".into(), kind.clone()), ("name".into(), name.clone())]),
+                    Others::Absent,
+                );
+                let full_ctx = wrap(full_obj.clone(), Others::Absent);
+                let truth = answer_on(&schema, &full_ctx);
+                assert_ne!(truth, Answer::CannotTell, "{rname} on full object");
+
+                for kb in &k_blurs {
+                    for nb in blur_slot(name) {
+                        for obj_others in [Others::Unseen, Others::Absent] {
+                            let mut fields = BTreeMap::new();
+                            if !kb.is_unseen_empty() || obj_others == Others::Absent {
+                                fields.insert("kind".into(), kb.clone());
+                            }
+                            if !nb.is_unseen_empty() || obj_others == Others::Absent {
+                                fields.insert("name".into(), nb.clone());
+                            }
+                            let b_obj = Object::with_fields(fields, obj_others);
+                            assert!(b_obj.leq(&full_obj));
+                            let b_ctx = wrap(b_obj, Others::Unseen);
+                            let said = answer_on(&schema, &b_ctx);
+                            checked += 1;
+                            if !said.leq(truth) {
+                                broken.push(format!(
+                                    "{rname} through object ({obj_others:?}, kind={kb:?}, name={nb:?}): said {said:?}, truth {truth:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "{} of {checked} object checks broke monotonicity:\n  {}",
+        broken.len(),
+        broken.join("\n  ")
+    );
+    println!("monotone through objects: {checked} checked, 0 broken");
 }

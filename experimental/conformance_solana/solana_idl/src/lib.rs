@@ -371,9 +371,9 @@ pub fn pda_ns(pda: &PdaSpec) -> GhostNs {
 /// as the ghost `pda_ns(pda).key("address")`. A seed the step cannot read
 /// leaves the ghost unwritten: the rule stays open, never a guess.
 pub fn observe_pdas(spec: &InstructionSpec, ctx: conformance_lang::ValueCtx) -> conformance_lang::ValueCtx {
-    use conformance_lang::{AbsVal, Atom};
-    let program_id = match ctx.values.get("program_id") {
-        Some(AbsVal::Known(Atom::Str(b58))) => bs58::decode(b58).into_vec().ok(),
+    use conformance_lang::{Atom, Partial, Slot};
+    let program_id = match ctx.read("program_id") {
+        Slot::Present(Partial::Scalar(Atom::Str(b58))) => bs58::decode(b58).into_vec().ok(),
         _ => None,
     };
     let Some(program_id) = program_id.filter(|v| v.len() == 32) else {
@@ -399,10 +399,10 @@ pub fn observe_pdas(spec: &InstructionSpec, ctx: conformance_lang::ValueCtx) -> 
                 Some("account") => {
                     let Some(path) = seed["path"].as_str() else { continue 'pda };
                     let key = format!("accounts.{path}");
-                    let Some(AbsVal::Record(m) | AbsVal::Whole(m)) = ctx.values.get(&key) else {
+                    let Slot::Present(Partial::Object(m)) = ctx.read(&key) else {
                         continue 'pda;
                     };
-                    let Some(AbsVal::Known(Atom::Str(b58))) = m.get("pubkey") else {
+                    let Slot::Present(Partial::Scalar(Atom::Str(b58))) = m.read("pubkey") else {
                         continue 'pda;
                     };
                     let Ok(bytes) = bs58::decode(b58).into_vec() else { continue 'pda };

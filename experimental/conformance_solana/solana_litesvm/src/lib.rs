@@ -14,7 +14,7 @@ use litesvm::LiteSVM;
 use solana_address::Address;
 use solana_observe::{observe_account, observe_packed, Codecs, Layout};
 use solana_transaction::Transaction;
-use tiny_ir::{joined, AbsVal, Fact, GhostNs, Schema, ValueCtx};
+use tiny_ir::{joined, Fact, GhostNs, Partial, Schema, Slot, ValueCtx};
 
 /// What the camera saw: one transition photo per transaction, in order, and
 /// one photo of the history ghosts it folded on the way.
@@ -133,10 +133,10 @@ enum Seen {
 }
 
 fn seen(photo: &ValueCtx) -> Seen {
-    let vals = || photo.values.values();
-    if vals().any(|v| matches!(v, AbsVal::Known(_))) {
+    let vals = || photo.root.fields.values();
+    if vals().any(|v| matches!(v, Slot::Present(Partial::Scalar(_)))) {
         Seen::Alive
-    } else if photo.values.is_empty() || !vals().all(|v| matches!(v, AbsVal::Absent)) {
+    } else if photo.root.fields.is_empty() || !vals().all(|v| matches!(v, Slot::Absent)) {
         Seen::Unreadable
     } else {
         Seen::Gone

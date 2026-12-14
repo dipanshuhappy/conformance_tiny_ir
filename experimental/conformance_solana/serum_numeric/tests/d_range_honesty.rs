@@ -91,8 +91,10 @@ fn over_2_to_53_a_naive_checker_blesses_a_wrong_vault() {
         }
     );
     let owed_key = serum_numeric::ghosts::books_ns().key("pc_owed");
-    let owed_dec = match photos[q].values.get(&format!("{owed_key}_dec")) {
-        Some(tiny_ir::AbsVal::Known(tiny_ir::Atom::Str(s))) => s.parse::<u64>().unwrap(),
+    let owed_dec = match photos[q].read(&format!("{owed_key}_dec")) {
+        tiny_ir::Slot::Present(tiny_ir::Partial::Scalar(tiny_ir::Atom::Str(s))) => {
+            s.parse::<u64>().unwrap()
+        }
         other => panic!("{other:?}"),
     };
     assert_eq!(owed_dec, vault, "the real books owe the real vault");
@@ -265,8 +267,8 @@ fn lot_size_at_u64_max_the_number_is_open_the_ghost_is_exact() {
     let ghost = snapshot_step(&d, ValueCtx::default());
     let rem = snapshot_ns().key("coin_deposits_rem");
     assert_eq!(
-        ghost.values.get(&rem),
-        Some(&tiny_ir::AbsVal::num(3_047_082_348_600.0))
+        ghost.read(&rem),
+        &tiny_ir::Slot::num(3_047_082_348_600.0)
     );
     assert_eq!(
         judge("lot max ghost", &snapshot_rules(), &ghost),

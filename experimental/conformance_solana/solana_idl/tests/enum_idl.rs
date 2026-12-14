@@ -1,7 +1,7 @@
 //! B1: IDL enums. Unit-only → 1 byte, `Codec::Enum`, `one_of` of the variant
 //! indices (a free invariant from the IDL). Data-carrying → `Layout::Enum`.
 
-use conformance_lang::{eval_schema, AbsVal, Invariant, Schema};
+use conformance_lang::{eval_schema, Invariant, Schema, Slot};
 use serde_json::{json, Value};
 use solana_idl::account_spec;
 use solana_observe::{observe_account, observe_packed, Codec, Layout};
@@ -78,7 +78,7 @@ fn unit_enum_is_one_byte_with_variant_indices() {
     assert_eq!(spec.layouts[1], ("side".to_string(), Layout::Fixed(1)));
 
     let ctx = observe_account(&spec.schema, &spec.codecs, &order_bytes(1, 5));
-    assert_eq!(ctx.values["side"], AbsVal::known("1"));
+    assert_eq!(ctx.read("side"), &Slot::known("1"));
     let report = eval_schema(&spec.schema, &ctx, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -148,14 +148,14 @@ fn data_enum_variants_decode_through_observe_packed() {
     let pos = |ctx: &conformance_lang::ValueCtx, k: &str| ctx.wire[k].pos.unwrap();
 
     let open = photo(&[0]);
-    assert_eq!(open.values["state"], AbsVal::known("0"));
+    assert_eq!(open.read("state"), &Slot::known("0"));
     assert_eq!(pos(&open, "flag"), 10);
 
     let mut filled = vec![1u8];
     filled.extend_from_slice(&500u64.to_le_bytes());
     let filled = photo(&filled);
-    let record = |pairs: &[(&str, AbsVal)]| {
-        AbsVal::Record(
+    let record = |pairs: &[(&str, Slot)]| {
+        Slot::object(
             pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
@@ -163,10 +163,10 @@ fn data_enum_variants_decode_through_observe_packed() {
         )
     };
     assert_eq!(
-        filled.values["state"],
-        record(&[
-            ("variant", AbsVal::known("1")),
-            ("price", AbsVal::known("500"))
+        filled.read("state"),
+        &record(&[
+            ("variant", Slot::known("1")),
+            ("price", Slot::known("500"))
         ])
     );
     assert_eq!(pos(&filled, "flag"), 18);
@@ -176,15 +176,15 @@ fn data_enum_variants_decode_through_observe_packed() {
     partial.extend_from_slice(&[0u8; 32]);
     let partial = photo(&partial);
     assert_eq!(
-        partial.values["state"],
-        record(&[
-            ("variant", AbsVal::known("2")),
-            ("0", AbsVal::known("7")),
-            ("1", AbsVal::known("11111111111111111111111111111111")),
+        partial.read("state"),
+        &record(&[
+            ("variant", Slot::known("2")),
+            ("0", Slot::known("7")),
+            ("1", Slot::known("11111111111111111111111111111111")),
         ])
     );
     assert_eq!(pos(&partial, "flag"), 46);
-    assert_eq!(partial.values["flag"], AbsVal::known("true"));
+    assert_eq!(partial.read("flag"), &Slot::known("true"));
 
     let report = eval_schema(&spec.schema, &partial, None);
     assert!(report.findings.is_empty(), "{:?}", report.findings);

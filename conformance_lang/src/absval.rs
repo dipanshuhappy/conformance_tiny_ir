@@ -1,4 +1,18 @@
-//! Abstract values at a site — Known / OneOf / Array / Record / Whole / Absent / Unknown.
+//! Photo values — `Slot` and `Partial`, ordered by what is known.
+//!
+//! ```text
+//! Slot (is anything here?)
+//!   Unseen { except }   not looked at yet — anything not in `except`, including Absent
+//!   Absent              looked: nothing here
+//!   Present(Partial)    looked: something here
+//!
+//! Partial (what is here?)
+//!   Unseen { except }   here, value not seen — any value not in `except`, never Absent
+//!   Scalar(Atom)        "hi", 5, true, null
+//!   List([Slot])        a list, item by item
+//!   Object { fields, others: Unseen | Absent }
+//!                       a record: `others: Unseen` is open; `others: Absent` is closed
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -47,39 +61,193 @@ impl fmt::Debug for Atom {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum AbsVal {
-    Known(Atom),
-    OneOf(BTreeSet<String>),
-    /// Observed a sequence (`vec![…]` / `Multiple`), with children.
-    Array(Vec<AbsVal>),
-    /// Observed a struct (`ErrorMessage { … }`). Names are the inner Schema
-    /// fields. A name that is not here is **unobserved**.
-    Record(BTreeMap<String, AbsVal>),
-    /// A record seen **whole** — the value itself was in hand, not a walk over
-    /// the code that builds it. A name that is not here is **Absent**.
-    Whole(BTreeMap<String, AbsVal>),
-    /// Explicitly missing (None / not emitted).
+/// What a name not listed in an [`Object`] means.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Others {
+    /// An observation: a missing name was not looked at (`Slot::Unseen`).
+    #[default]
+    Unseen,
+    /// Seen whole: a missing name is surely `Slot::Absent`.
     Absent,
-    /// Dynamic — compile-time check cannot decide.
-    Unknown,
 }
 
-impl AbsVal {
+/// A record with named slots, either open (`Others::Unseen`) or closed (`Others::Absent`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Object {
+    pub fields: BTreeMap<String, Slot>,
+    pub others: Others,
+}
+
+impl Object {
+    pub fn open() -> Self {
+        Self {
+            fields: BTreeMap::new(),
+            others: Others::Unseen,
+        }
+    }
+
+    pub fn closed() -> Self {
+        Self {
+            fields: BTreeMap::new(),
+            others: Others::Absent,
+        }
+    }
+
+    pub fn with_fields(fields: BTreeMap<String, Slot>, others: Others) -> Self {
+        Self { fields, others }
+    }
+
+    /// Look up `field`: a missing key is `Slot::Unseen` on an open object and
+    /// `Slot::Absent` on a closed one.
+    pub fn read(&self, field: &str) -> &Slot {
+        static UNSEEN: Slot = Slot::Unseen(BTreeSet::new());
+        static ABSENT: Slot = Slot::Absent;
+        match self.fields.get(field) {
+            Some(s) => s,
+            None => match self.others {
+                Others::Unseen => &UNSEEN,
+                Others::Absent => &ABSENT,
+            },
+        }
+    }
+
+    /// True if `other` knows at least as much as `self` (`self ⊑ other`).
+    pub fn leq(&self, other: &Object) -> bool {
+        if self.others > other.others {
+            return false;
+        }
+        for k in self.fields.keys().chain(other.fields.keys()) {
+            if !self.read(k).leq(other.read(k)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What a present slot holds, possibly with holes inside.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Partial {
+    /// Present, but value not seen — any value not in `except`, never Absent.
+    Unseen(BTreeSet<String>),
+    Scalar(Atom),
+    List(Vec<Slot>),
+    Object(Object),
+}
+
+impl Partial {
+    pub fn unseen() -> Self {
+        Partial::Unseen(BTreeSet::new())
+    }
+
+    pub fn except(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Partial::Unseen(ex) => Some(ex),
+            _ => None,
+        }
+    }
+
+    /// True if `other` knows at least as much as `self` (`self ⊑ other`).
+    pub fn leq(&self, other: &Partial) -> bool {
+        match (self, other) {
+            (Partial::Unseen(a), Partial::Unseen(b)) => a.is_subset(b),
+            (Partial::Unseen(a), Partial::Scalar(Atom::Str(s))) => !a.contains(s),
+            (Partial::Unseen(_), Partial::Scalar(_) | Partial::List(_) | Partial::Object(_)) => {
+                true
+            }
+            (Partial::Scalar(a), Partial::Scalar(b)) => a == b,
+            (Partial::List(xs), Partial::List(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.leq(y))
+            }
+            (Partial::Object(a), Partial::Object(b)) => a.leq(b),
+            _ => false,
+        }
+    }
+}
+
+/// What a slot holds: unseen, absent, or present.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Slot {
+    /// Not looked at yet — anything not in `except`, including Absent.
+    Unseen(BTreeSet<String>),
+    /// Looked: nothing is here.
+    Absent,
+    /// Looked: something is here.
+    Present(Partial),
+}
+
+impl Slot {
+    pub fn unseen() -> Self {
+        Slot::Unseen(BTreeSet::new())
+    }
+
+    pub fn unseen_except(except: BTreeSet<String>) -> Self {
+        Slot::Unseen(except)
+    }
+
+    /// Something is here, value not seen (`Present(Partial::Unseen)`).
+    pub fn unknown() -> Self {
+        Slot::Present(Partial::unseen())
+    }
+
     pub fn known(s: impl Into<String>) -> Self {
-        AbsVal::Known(Atom::Str(s.into()))
+        Slot::Present(Partial::Scalar(Atom::Str(s.into())))
     }
 
     pub fn num(n: f64) -> Self {
-        AbsVal::Known(Atom::Num(n))
+        Slot::Present(Partial::Scalar(Atom::Num(n)))
     }
 
     pub fn bool(b: bool) -> Self {
-        AbsVal::Known(Atom::Bool(b))
+        Slot::Present(Partial::Scalar(Atom::Bool(b)))
+    }
+
+    pub fn null() -> Self {
+        Slot::Present(Partial::Scalar(Atom::Null))
+    }
+
+    pub fn scalar(a: Atom) -> Self {
+        Slot::Present(Partial::Scalar(a))
+    }
+
+    pub fn list(xs: Vec<Slot>) -> Self {
+        Slot::Present(Partial::List(xs))
+    }
+
+    pub fn object(fields: BTreeMap<String, Slot>) -> Self {
+        Slot::Present(Partial::Object(Object::with_fields(fields, Others::Unseen)))
+    }
+
+    pub fn whole(fields: BTreeMap<String, Slot>) -> Self {
+        Slot::Present(Partial::Object(Object::with_fields(fields, Others::Absent)))
+    }
+
+    pub fn is_unseen_empty(&self) -> bool {
+        matches!(self, Slot::Unseen(ex) if ex.is_empty())
+    }
+
+    pub fn except(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Slot::Unseen(ex) => Some(ex),
+            Slot::Present(p) => p.except(),
+            Slot::Absent => None,
+        }
+    }
+
+    /// True if `other` knows at least as much as `self` (`self ⊑ other`).
+    pub fn leq(&self, other: &Slot) -> bool {
+        match (self, other) {
+            (Slot::Unseen(a), Slot::Unseen(b)) => a.is_subset(b),
+            (Slot::Unseen(_), Slot::Absent) => true,
+            (Slot::Unseen(a), Slot::Present(p)) => Partial::Unseen(a.clone()).leq(p),
+            (Slot::Absent, Slot::Absent) => true,
+            (Slot::Present(a), Slot::Present(b)) => a.leq(b),
+            _ => false,
+        }
     }
 }
 
-/// A Known value, all the way down: no Unknown, no unobserved name. This is
+/// A Known value, all the way down: no `Unseen`, no open `Object`. This is
 /// what a validator can be handed.
 #[derive(Clone, PartialEq)]
 pub enum Value {
@@ -121,23 +289,34 @@ impl Value {
         }
     }
 
-    /// The photo as a value — when it is one. A photo with a hole in it is not
-    /// a value, and that is Undecidable: a validator run on part of a record
-    /// would Fail what was merely not seen.
-    pub(crate) fn of(val: &AbsVal) -> Result<Value, String> {
+    /// The slot as a complete value — when it is one. A slot with any `Unseen`
+    /// inside is not a value, and that is Undecidable: a validator run on part
+    /// of an object would Fail what was merely not seen.
+    pub(crate) fn of(slot: &Slot) -> Result<Value, String> {
+        match slot {
+            Slot::Present(p) => Self::of_partial(p),
+            Slot::Absent => Err("an absent list element is not a value".into()),
+            Slot::Unseen(_) => Err("value unseen".into()),
+        }
+    }
+
+    pub(crate) fn of_partial(val: &Partial) -> Result<Value, String> {
         Ok(match val {
-            AbsVal::Known(a) => Value::Atom(a.clone()),
-            AbsVal::Array(xs) => Value::List(xs.iter().map(Value::of).collect::<Result<_, _>>()?),
-            AbsVal::Whole(m) => Value::Record(
-                m.iter()
-                    .filter(|(_, v)| **v != AbsVal::Absent)
-                    .map(|(k, v)| Ok((k.clone(), Value::of(v)?)))
-                    .collect::<Result<_, String>>()?,
-            ),
-            AbsVal::Record(_) => return Err("record was not observed whole".into()),
-            AbsVal::Absent => return Err("an absent list element is not a value".into()),
-            AbsVal::Unknown => return Err("value Unknown".into()),
-            AbsVal::OneOf(_) => return Err("OneOf, not a single value".into()),
+            Partial::Scalar(a) => Value::Atom(a.clone()),
+            Partial::List(xs) => {
+                Value::List(xs.iter().map(Value::of).collect::<Result<_, _>>()?)
+            }
+            Partial::Object(obj) => match obj.others {
+                Others::Unseen => return Err("object was not observed whole".into()),
+                Others::Absent => Value::Record(
+                    obj.fields
+                        .iter()
+                        .filter(|(_, v)| **v != Slot::Absent)
+                        .map(|(k, v)| Ok((k.clone(), Value::of(v)?)))
+                        .collect::<Result<_, String>>()?,
+                ),
+            },
+            Partial::Unseen(_) => return Err("value unseen".into()),
         })
     }
 }
@@ -167,14 +346,14 @@ pub fn undecidable(why: impl Into<String>) -> Score {
     Err(ApplyErr::Undecidable(why.into()))
 }
 
-/// How `AbsVal` becomes `A`. Lift picks `A`; `refine(|x|)` is `Fn(&A::Arg)`.
+/// How [`Slot`] becomes `A`. Lift picks `A`; `refine(|x|)` is `Fn(&A::Arg)`.
 ///
 /// `str` / `f64` / `bool` read one scalar, and each scalar of a list. [`Atom`]
 /// reads exactly one scalar of any kind — a list of them is not one. [`Value`]
 /// reads the whole photo at once — a list is one value, not each of its items.
 pub trait Photo: Sized + 'static {
     type Arg: ?Sized + Send + Sync + std::fmt::Debug + 'static;
-    fn apply(val: &AbsVal, check: impl Fn(&Self::Arg) -> Score) -> Score;
+    fn apply(slot: &Slot, check: impl Fn(&Self::Arg) -> Score) -> Score;
 }
 
 /// The `x` in `refine(|x|)`. rustc types this from the closure; lift maps field → this.
@@ -204,58 +383,61 @@ impl PhotoArg for Atom {
 
 impl Photo for Atom {
     type Arg = Atom;
-    fn apply(val: &AbsVal, check: impl Fn(&Atom) -> Score) -> Score {
-        match val {
-            AbsVal::Known(atom) => check(atom),
-            AbsVal::Unknown => Err(ApplyErr::Undecidable("value Unknown".into())),
-            AbsVal::Absent => Err(ApplyErr::Fail("is absent".into())),
-            AbsVal::Array(_) => Err(ApplyErr::Fail("is a list, not one value".into())),
-            AbsVal::Record(_) | AbsVal::Whole(_) => Err(ApplyErr::Fail("is a record".into())),
-            AbsVal::OneOf(_) => Err(ApplyErr::Undecidable("OneOf, not a single value".into())),
+    fn apply(slot: &Slot, check: impl Fn(&Atom) -> Score) -> Score {
+        match slot {
+            Slot::Present(Partial::Scalar(atom)) => check(atom),
+            Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => {
+                Err(ApplyErr::Undecidable("value unseen".into()))
+            }
+            Slot::Absent => Err(ApplyErr::Fail("is absent".into())),
+            Slot::Present(Partial::List(_)) => {
+                Err(ApplyErr::Fail("is a list, not one value".into()))
+            }
+            Slot::Present(Partial::Object(_)) => Err(ApplyErr::Fail("is a record".into())),
         }
     }
 }
 
 impl Photo for String {
     type Arg = str;
-    fn apply(val: &AbsVal, check: impl Fn(&str) -> Score) -> Score {
+    fn apply(slot: &Slot, check: impl Fn(&str) -> Score) -> Score {
         let pick = |a: &Atom| match a {
             Atom::Str(s) => check(s),
             other => Err(ApplyErr::Fail(format!("= {other:?}, not a string"))),
         };
-        each_atom(val, &pick)
+        each_atom(slot, &pick)
     }
 }
 
 impl Photo for f64 {
     type Arg = f64;
-    fn apply(val: &AbsVal, check: impl Fn(&f64) -> Score) -> Score {
+    fn apply(slot: &Slot, check: impl Fn(&f64) -> Score) -> Score {
         let pick = |a: &Atom| match a {
             Atom::Num(n) => check(n),
             other => Err(ApplyErr::Fail(format!("= {other:?}, not a number"))),
         };
-        each_atom(val, &pick)
+        each_atom(slot, &pick)
     }
 }
 
 impl Photo for bool {
     type Arg = bool;
-    fn apply(val: &AbsVal, check: impl Fn(&bool) -> Score) -> Score {
+    fn apply(slot: &Slot, check: impl Fn(&bool) -> Score) -> Score {
         let pick = |a: &Atom| match a {
             Atom::Bool(b) => check(b),
             other => Err(ApplyErr::Fail(format!("= {other:?}, not a boolean"))),
         };
-        each_atom(val, &pick)
+        each_atom(slot, &pick)
     }
 }
 
 impl Photo for Value {
     type Arg = Value;
-    fn apply(val: &AbsVal, check: impl Fn(&Value) -> Score) -> Score {
-        if *val == AbsVal::Absent {
+    fn apply(slot: &Slot, check: impl Fn(&Value) -> Score) -> Score {
+        if *slot == Slot::Absent {
             return Err(ApplyErr::Fail("is absent".into()));
         }
-        match Value::of(val) {
+        match Value::of(slot) {
             Ok(v) => check(&v),
             Err(why) => Err(ApplyErr::Undecidable(why)),
         }
@@ -263,15 +445,16 @@ impl Photo for Value {
 }
 
 /// One scalar, or each scalar of a list. A Known-illegal item is a Fail even
-/// when another item is Unknown.
-fn each_atom(val: &AbsVal, check: &dyn Fn(&Atom) -> Score) -> Score {
-    match val {
-        AbsVal::Known(a) => check(a),
-        AbsVal::Unknown => Err(ApplyErr::Undecidable("value Unknown".into())),
-        AbsVal::Absent => Err(ApplyErr::Fail("is absent".into())),
-        AbsVal::Record(_) | AbsVal::Whole(_) => Err(ApplyErr::Fail("is a record".into())),
-        AbsVal::OneOf(_) => Err(ApplyErr::Undecidable("OneOf, not a single value".into())),
-        AbsVal::Array(xs) => {
+/// when another item is unseen.
+fn each_atom(slot: &Slot, check: &dyn Fn(&Atom) -> Score) -> Score {
+    match slot {
+        Slot::Present(Partial::Scalar(a)) => check(a),
+        Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => {
+            Err(ApplyErr::Undecidable("value unseen".into()))
+        }
+        Slot::Absent => Err(ApplyErr::Fail("is absent".into())),
+        Slot::Present(Partial::Object(_)) => Err(ApplyErr::Fail("is a record".into())),
+        Slot::Present(Partial::List(xs)) => {
             let mut und = None;
             for x in xs {
                 match each_atom(x, check) {

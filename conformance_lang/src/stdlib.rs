@@ -1,6 +1,6 @@
 //! Stdlib invariants — not new primitives.
 
-use crate::absval::{fail, pass, undecidable, AbsVal, Atom};
+use crate::absval::{fail, pass, undecidable, Atom, Partial, Slot};
 use crate::ir::{CmpOp, Form, Invariant, Kind, Predicate, Range, Refine, Rewrite, Schema};
 
 pub fn one_of(values: &[&str]) -> Invariant {
@@ -130,16 +130,19 @@ pub fn multiple_of(step: f64) -> Result<Invariant, BadStep> {
 
 /// The length of a string, in code points, or of a list, in items.
 pub fn length(min: Option<usize>, max: Option<usize>) -> Invariant {
-    Invariant::Refine(crate::ir::RefineFn::on_label(move |val| {
+    Invariant::Refine(crate::ir::RefineFn::on_label(move |slot| {
         // How long a list is does not depend on what its items are.
-        let n = match val {
-            AbsVal::Known(Atom::Str(s)) => s.chars().count(),
-            AbsVal::Array(items) => items.len(),
-            AbsVal::Known(other) => return fail(format!("= {other:?}, which has no length")),
-            AbsVal::Record(_) | AbsVal::Whole(_) => return fail("is a record, which has no length"),
-            AbsVal::Absent => return fail("is absent"),
-            AbsVal::Unknown => return undecidable("value Unknown"),
-            AbsVal::OneOf(_) => return undecidable("OneOf, not a single value"),
+        let n = match slot {
+            Slot::Present(Partial::Scalar(Atom::Str(s))) => s.chars().count(),
+            Slot::Present(Partial::List(items)) => items.len(),
+            Slot::Present(Partial::Scalar(other)) => {
+                return fail(format!("= {other:?}, which has no length"))
+            }
+            Slot::Present(Partial::Object(_)) => return fail("is a record, which has no length"),
+            Slot::Absent => return fail("is absent"),
+            Slot::Unseen(_) | Slot::Present(Partial::Unseen(_)) => {
+                return undecidable("value unseen")
+            }
         };
         if min.is_some_and(|m| n < m) {
             fail(format!("has length {n}, under {}", min.unwrap_or(0)))

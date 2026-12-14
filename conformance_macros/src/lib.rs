@@ -9,7 +9,7 @@ use conformance_lang::build::{CannotTell, Check, Config};
 use conformance_lang::{
     absent, at, defined, eval_files, eval_unfold_named, matches as matches_pattern, one_of,
     or_absent, pred_eq, pred_in,
-    pred_not, rewrite, shape, when, width, Field, Form, Invariant, Locator, Predicate, Schema,
+    pred_not, rewrite, shape, unique, when, width, Field, Form, Invariant, Locator, Predicate, Schema,
 };
 use proc_macro::TokenStream;
 use quote::quote;
@@ -23,7 +23,7 @@ use syn::{
 /// `#[derive(Schema)]` + field attrs generate `fn conformance_schema() -> Schema`.
 #[proc_macro_derive(
     Schema,
-    attributes(enum_, required_if, field, pos, len, shape, when, refine, matches, nested, leaf)
+    attributes(enum_, required_if, field, pos, len, shape, when, refine, matches, nested, leaf, unique)
 )]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -116,6 +116,16 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
                 props.push(quote_nested(&f.ty));
             } else if attr.path().is_ident("leaf") {
                 // opt out of default nested walk
+            } else if attr.path().is_ident("unique") {
+                if let Err(e) = attr.meta.require_path_only() {
+                    return e.to_compile_error().into();
+                }
+                let u = quote! { ::conformance_lang::unique() };
+                if is_option_ty(&f.ty) {
+                    props.push(quote! { ::conformance_lang::or_absent(#u) });
+                } else {
+                    props.push(u);
+                }
             } else if attr.path().is_ident("matches") {
                 match parse_matches_attr(attr) {
                     Ok(pat) => {
@@ -204,8 +214,7 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
             /// is whole. A field the derive cannot read is Unknown — there,
             /// not known — never skipped.
             pub fn conformance_photo(&self) -> ::conformance_lang::ValueCtx {
-                let mut __ctx = ::conformance_lang::ValueCtx::default();
-                __ctx.whole = true;
+                let mut __ctx = ::conformance_lang::ValueCtx::closed();
                 #(#photo_tokens)*
                 __ctx
             }
@@ -253,28 +262,30 @@ fn photo_expr(ty: &Type, access: proc_macro2::TokenStream, leaf: bool) -> proc_m
         return quote! {
             match #access {
                 ::core::option::Option::Some(__v) => #some,
-                ::core::option::Option::None => ::conformance_lang::AbsVal::Absent,
+                ::core::option::Option::None => ::conformance_lang::Slot::Absent,
             }
         };
     }
     if let Some(inner) = generic_inner_ty(ty, "Vec") {
         let item = photo_expr(inner, quote! { __v }, leaf);
         return quote! {
-            ::conformance_lang::AbsVal::Array(#access.iter().map(|__v| #item).collect())
+            ::conformance_lang::Slot::list(#access.iter().map(|__v| #item).collect())
         };
     }
     match name.as_deref() {
         Some("String") => quote! {
-            ::conformance_lang::AbsVal::known(::core::clone::Clone::clone(#access))
+            ::conformance_lang::Slot::known(::core::clone::Clone::clone(#access))
         },
-        Some("bool") => quote! { ::conformance_lang::AbsVal::bool(*#access) },
+        Some("bool") => quote! { ::conformance_lang::Slot::bool(*#access) },
         Some(n) if NUMBERS.contains(&n) => {
-            quote! { ::conformance_lang::AbsVal::num(*#access as f64) }
+            quote! { ::conformance_lang::Slot::num(*#access as f64) }
         }
         _ if !leaf && should_nest(ty) => quote! {
-            ::conformance_lang::AbsVal::Whole(#access.conformance_photo().values)
+            ::conformance_lang::Slot::Present(::conformance_lang::Partial::Object(
+                #access.conformance_photo().root,
+            ))
         },
-        _ => quote! { ::conformance_lang::AbsVal::Unknown },
+        _ => quote! { ::conformance_lang::Slot::unknown() },
     }
 }
 
@@ -719,6 +730,13 @@ fn schema_from_fields(name: &str, fields: &FieldsNamed) -> syn::Result<Schema> {
                 });
             } else if attr.path().is_ident("required_if") {
                 invariants.push(when(required_if_pred_ir(attr)?, defined()));
+            } else if attr.path().is_ident("unique") {
+                attr.meta.require_path_only()?;
+                invariants.push(if is_option_ty(&f.ty) {
+                    or_absent(unique())
+                } else {
+                    unique()
+                });
             } else if attr.path().is_ident("matches") {
                 let pat = parse_matches_attr(attr)?;
                 let refine = matches_pattern(&pat).map_err(|e| {

@@ -24,7 +24,7 @@ use solana_observe::{path_field, Codec, Codecs, Layout};
 use solana_signer::Signer;
 use solana_system_interface::instruction::create_account;
 use solana_transaction::Transaction;
-use tiny_ir::{eval_schema, le_field, one_of, AbsVal, FindingKind, Schema, ValueCtx};
+use tiny_ir::{eval_schema, le_field, one_of, FindingKind, Partial, Schema, Slot, ValueCtx};
 
 /// A token account with a balance, a mint, and somewhere to send tokens.
 struct World {
@@ -195,15 +195,15 @@ fn stays_closed() -> Schema {
     }
 }
 
-fn member<'a>(ctx: &'a ValueCtx, part: &str, name: &str) -> Option<&'a AbsVal> {
-    match ctx.values.get(part)? {
-        AbsVal::Whole(m) | AbsVal::Record(m) => m.get(name),
+fn member<'a>(ctx: &'a ValueCtx, part: &str, name: &str) -> Option<&'a Slot> {
+    match ctx.read(part) {
+        Slot::Present(Partial::Object(m)) => m.fields.get(name),
         _ => None,
     }
 }
 
-fn num(n: f64) -> AbsVal {
-    AbsVal::Known(tiny_ir::Atom::Num(n))
+fn num(n: f64) -> Slot {
+    Slot::num(n)
 }
 
 /// (fails, undecidable) of `schema` on one photo.
@@ -217,10 +217,11 @@ fn verdict(schema: &Schema, ctx: &ValueCtx) -> (usize, usize) {
     (report.fails().count(), open)
 }
 
-fn ghost(trace: &Trace) -> Option<&AbsVal> {
+fn ghost(trace: &Trace) -> Option<&Slot> {
     trace
         .summary
-        .values
+        .root
+        .fields
         .get(&close_resurrection_ns().key(RESURRECTED_AFTER_CLOSE))
 }
 
@@ -241,7 +242,7 @@ fn a_withdraw_only_trace_never_gains() {
     assert_eq!(trace.steps.len(), 2);
 
     let first = &trace.steps[0];
-    assert!(!first.values.contains_key("prev"), "step 0 has no prev");
+    assert!(!first.root.fields.contains_key("prev"), "step 0 has no prev");
     assert_eq!(
         member(first, "post", "amount"),
         Some(&num(950.0)),
@@ -254,7 +255,7 @@ fn a_withdraw_only_trace_never_gains() {
     assert_eq!(member(second, "post", "amount"), Some(&num(850.0)));
     assert_eq!(member(second, "data", "amount"), Some(&num(100.0)));
     // In a closed ledger nothing runs between steps: prev is the pre photo.
-    assert_eq!(second.values.get("prev"), second.values.get("pre"));
+    assert_eq!(second.root.fields.get("prev"), second.root.fields.get("pre"));
     assert_eq!(verdict(&never_gains(), second), (0, 0));
 }
 
@@ -296,7 +297,7 @@ fn a_failed_middle_step_seats_no_post_and_prev_skips_it() {
     let trace = w.run(txs);
 
     let failed = &trace.steps[1];
-    assert!(!failed.values.contains_key("post"), "no post on failure");
+    assert!(!failed.root.fields.contains_key("post"), "no post on failure");
     assert_eq!(member(failed, "prev", "amount"), Some(&num(950.0)));
     assert_eq!(
         verdict(&never_gains(), failed),
@@ -306,8 +307,8 @@ fn a_failed_middle_step_seats_no_post_and_prev_skips_it() {
 
     let after = &trace.steps[2];
     assert_eq!(
-        after.values.get("prev"),
-        trace.steps[0].values.get("post"),
+        after.root.fields.get("prev"),
+        trace.steps[0].root.fields.get("post"),
         "prev is the last post the camera seated"
     );
     assert_eq!(member(after, "post", "amount"), Some(&num(850.0)));
@@ -334,15 +335,15 @@ fn closing_last_stays_closed() {
     let trace = w.run(txs);
     let closed = &trace.steps[1];
     assert!(
-        closed.values.contains_key("post"),
+        closed.root.fields.contains_key("post"),
         "SPL closed it: the post is seated"
     );
     assert_eq!(
         member(closed, "post", "amount"),
-        Some(&AbsVal::Absent),
+        Some(&Slot::Absent),
         "gone"
     );
-    assert_eq!(ghost(&trace), Some(&AbsVal::known("false")));
+    assert_eq!(ghost(&trace), Some(&Slot::known("false")));
     assert_eq!(verdict(&stays_closed(), &trace.summary), (0, 0));
 }
 
@@ -356,7 +357,7 @@ fn a_resurrected_account_fails_the_history_rule() {
 
     let back = &trace.steps[2];
     assert!(
-        !back.values.contains_key("pre"),
+        !back.root.fields.contains_key("pre"),
         "nothing at the address before"
     );
     assert_eq!(
@@ -364,7 +365,7 @@ fn a_resurrected_account_fails_the_history_rule() {
         Some(&num(0.0)),
         "SPL really re-initialized it"
     );
-    assert_eq!(ghost(&trace), Some(&AbsVal::known("true")));
+    assert_eq!(ghost(&trace), Some(&Slot::known("true")));
 
     let report = eval_schema(&stays_closed(), &trace.summary, None);
     let fails: Vec<_> = report.fails().collect();

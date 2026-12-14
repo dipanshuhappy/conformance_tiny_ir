@@ -134,10 +134,10 @@ fn pc_lot_candidate_fails_on_real_markets_exactly_where_it_is_false() {
         let p = photo(r);
         // The camera's number is Unknown exactly when it is over 2^53.
         assert_eq!(
-            match p.values.get("market") {
-                Some(tiny_ir::AbsVal::Record(m)) => m.get("pc_deposits_total"),
+            match p.read("market") {
+                tiny_ir::Slot::Present(tiny_ir::Partial::Object(m)) => m.fields.get("pc_deposits_total"),
                 _ => None,
-            } == Some(&tiny_ir::AbsVal::Unknown),
+            } == Some(&tiny_ir::Slot::unknown()),
             big,
             "{}",
             r.address

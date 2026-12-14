@@ -5,8 +5,8 @@
 #![cfg(feature = "serde")]
 
 use conformance_lang::{
-    absent, defined, eval_schema, is, nested, one_of, AbsVal, Field, FindingKind, Invariant, Kind,
-    Locator, Schema, ValueCtx,
+    absent, defined, eval_schema, is, nested, one_of, Field, FindingKind, Invariant, Kind,
+    Locator, Others, Partial, Schema, Slot, ValueCtx,
 };
 
 fn field(name: &str, invariants: Vec<Invariant>) -> Field {
@@ -44,11 +44,11 @@ fn values_is_an_observation_and_value_is_the_value_itself() {
     let s = schema(vec![field("name", vec![defined()]), field("note", vec![absent()])]);
     // observed: `name` was not looked at; `note: null` says Absent
     let seen = ValueCtx::from_json(r#"{ "values": { "note": null } }"#).unwrap();
-    assert!(!seen.whole);
+    assert!(!seen.is_whole());
     assert_eq!(answers(&s, &seen), (0, 1));
     // whole: `name` is not there, which is Absent; `note` is there, null
     let whole = ValueCtx::from_json(r#"{ "value": { "note": null } }"#).unwrap();
-    assert!(whole.whole);
+    assert!(whole.is_whole());
     assert_eq!(answers(&s, &whole), (2, 0));
 }
 
@@ -87,7 +87,10 @@ fn unknown_rides_outside_the_value_tree() {
     let s = schema(vec![field("report", vec![nested(inner)])]);
     let ctx = ValueCtx::from_json(r#"{ "values": {}, "unknown": ["report.code"] }"#).unwrap();
     assert_eq!(answers(&s, &ctx), (0, 1));
-    assert!(matches!(ctx.values.get("report"), Some(AbsVal::Record(_))));
+    assert!(matches!(
+        ctx.root.fields.get("report"),
+        Some(Slot::Present(Partial::Object(o))) if o.others == Others::Unseen
+    ));
 }
 
 #[test]
@@ -129,5 +132,5 @@ fn two_seats_for_one_path_and_spoofed_ghosts_are_seating_errors() {
     }
     // Dots inside one flat key alone are still fine (a camera may seat flat).
     let ok = ValueCtx::from_json(r#"{ "values": { "terms.fee_bps": "30" } }"#).unwrap();
-    assert!(ok.values.contains_key("terms.fee_bps"));
+    assert!(ok.root.fields.contains_key("terms.fee_bps"));
 }
