@@ -96,9 +96,17 @@ impl Scratch {
         let build = Path::new(env!("CARGO_TARGET_TMPDIR")).join("downstream-target/debug/build");
         let mut out = String::new();
         for ent in std::fs::read_dir(&build).into_iter().flatten().flatten() {
-            if ent.file_name().to_string_lossy().starts_with("app-") {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("app-") {
                 if let Ok(text) = std::fs::read_to_string(ent.path().join("output")) {
                     out.push_str(&text);
+                }
+            } else if name == "app" {
+                for sub in std::fs::read_dir(ent.path()).into_iter().flatten().flatten() {
+                    if let Ok(text) = std::fs::read_to_string(sub.path().join("run/stdout")) {
+                        out.push_str(&text);
+                    }
                 }
             }
         }
