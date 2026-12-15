@@ -6,6 +6,7 @@
 
 mod absval;
 mod check;
+pub mod core;
 mod frontend;
 mod ghost;
 mod ir;
@@ -25,6 +26,7 @@ pub use absval::{
 pub use check::{
     eval_rewrite, eval_rewrites, eval_schema, CheckReport, Finding, FindingKind, Skip,
 };
+pub use core::{eval_core, eval_outcome_report, Core, CoreState, OutcomeSem, Sem};
 pub use frontend::{BuildError, FieldData, InvData, Refines, RewriteData, SchemaData};
 pub use ir::{
     CmpOp, Compose, Field, Form, Invariant, Kind, Locator, Predicate, Range, Refine, RefineFn,
@@ -38,8 +40,10 @@ pub use stdlib::{
     one_of_atoms, or_absent, pred_defined, pred_eq, pred_in, range, BadStep,
     pred_not, refine, refine_on, refine_score, refine_score_on, rewrite, shape, unique, when, width,
 };
+pub use step::{Mode, Outcome, Verdict};
 pub use unfold::{
-    eval_crate, eval_files, eval_tree, eval_unfold, eval_unfold_named, unfold, Observation,
+    eval_crate, eval_files, eval_tree, eval_unfold, eval_unfold_named, unfold, unfold_outcomes,
+    Observation,
 };
 
 /// Convenience: Msg toy schema used in README / tests.

@@ -510,16 +510,32 @@ evaluated separately.
 
 `observe(schema, read)` folds `schema.fields`. `read` uses **locators**; Eval still names Schema fields. `M` does not depend on Schema.
 
-**Observe, composed.** A step takes one photo and gives one photo per path: `S → [S]`. The walk is three ways of putting steps together, and nothing else (`step.rs`):
+**Observe, composed — `Outcome` (3-valued Game / MTS).** A step takes one photo and returns an `Outcome<S>` (`step.rs`):
 
 ```text
-unit      change nothing, one path
-then      each path that goes on is run through the next step; one that returned or jumped stays
-or        both, as separate paths              -- an `if`, the arms of a `match`: path split
-star      round until no new photo comes back  -- a loop; cut off and widened at a cap
+Empty            dead branch, or a loop with no exit
+Leaf(S)          one finished photo
+Must([Outcome])  solid fork (Opponent): a branch on a Schema field (`if m.kind == "hi"`)
+May([Outcome])   dashed fork (Hidden): an unread branch (`if go()`, `while go()`, unread `match`)
 ```
 
-`then` is the bind of a list monad, and `tests/step.rs` holds it to the laws: `unit` changes nothing on either side, grouping does not matter, and `then` runs the same on each branch of an `or`. A step a host supplies — a transform, a trace hook — is one more `S → [S]`; it is not an Invariant and not a kind of Eval.
+Three combinators put steps together:
+
+```text
+unit      change nothing: `Leaf(s)`
+then      each `Leaf` that goes on is run through the next step; one that returned or jumped stays
+must/may  keep branches apart without unioning, tagged with whether the walk read the condition
+star      go round until a loop head repeats on the current path; cut off and widen at a cap
+```
+
+Scoring an `Outcome` (`eval_outcome`) lifts single-value `Eval` by 3-valued minimax:
+- `Must`: **Fail** if any arm fails; **Pass** only if all arms pass; else **Undecidable**.
+- `May`: **Pass** if all arms pass; **Fail** if all arms fail (broken whichever way the unread branch goes); else **Undecidable** — never a false `Fail` on a guarded or dead branch.
+- `Empty`: dropped from its parent fork.
+
+`Outcome::then` is a monad (`tests/step.rs` holds it to the laws: `unit` on either side, associativity, distribution over `must` and `may`, and minimax monotonicity).
+
+**`Core` (Definitional Interpreter, `core.rs`).** Programs lower into seven non-redundant primitives (KAT + structured jumps + calls): `Write`, `Assume`, `Seq`, `Branch(Must | May)`, `Loop`, `Jump(Return | Break | Continue)`, and `Call`. One tiny interpreter `interp<S: Sem>` runs `Core` against any semantics (`OutcomeSem` for `Outcome<ValueCtx>`, or a future MIR/SMT/JS backend) without duplicating control-flow logic. A host-supplied step is still one more step in Observe; none of this is an Invariant or a second Eval.
 
 **Walk ⊂ Observe.** A walk is one way to emit `M`s. Layout JSON and live values are Observe with **no** AST walk.
 
@@ -567,7 +583,7 @@ A struct literal is a new value: what was known before is kept only for a struct
 
 A test **narrows** the photo; it does not overwrite it. Each branch sees what was already known *and* what the test adds. `if kind == "hi"` on a photo that says bye has no `then` path; on a field nobody wrote, `then` is hi and `else` excludes it. A branch whose test cannot hold is not a path — and a test that is a **literal** runs as the literal says: `if true` has no else path, `while true` is a `loop`, `while false` has no body, a `for` over a literal range that is never empty enters at least once, and over an empty one not at all. Only a literal says; a test or range the walk cannot read keeps both paths.
 
-A **loop** is the same law, repeated. A trip round the body is one more path, with the standing of an `if` branch — nothing is unioned. The photos at the top of the loop are collected until a trip brings back one that was already there; then every way of leaving has been seen. A path leaves by the test failing, by `break` (to the loop it names), or by `return`. `while` and `for` have a path that skips the body; `loop` does not. This always ends while fields hold literals from the source. A loop that keeps making new photos is cut off at 32, and every field is then forgotten — never guessed at.
+A **loop** is the same law, repeated. A trip round the body is one more branch, with the standing of an `if` (`Must` when the condition reads a Schema field; `May` when the condition or iterator is unread) — nothing is unioned. The photos at the top of the loop are tracked along the current path until a trip brings back one already seen; that back-edge yields `Empty`, since every finite way out is already explored from that loop head. A path leaves by the test failing, by `break` (to the loop it names), or by `return`. `while` and `for` have a path that skips the body; `loop` does not. A loop that keeps making new photos is cut off at 32, and only the fields the loop body can write are forgotten — fields untouched by the loop stay known.
 
 Only the fn's last line is its return. The same line at the end of an `if` block or a loop body in the middle of the fn is just the last thing that block does, with or without its semicolon.
 

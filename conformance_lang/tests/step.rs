@@ -141,3 +141,183 @@ fn star_past_the_cap_widens_instead_of_running_forever() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].n, -11, "the cut-off top (10), and nothing else waiting");
 }
+
+// ---- Outcome (3-valued Game / MTS) laws & Core Definitional Interpreter ----
+
+use std::collections::BTreeMap;
+use conformance_lang::core::{eval_core, Cond, Core, Jump, Rhs, Target};
+use conformance_lang::step::{star_outcome, verdict_of, Mode, Outcome, Verdict};
+use conformance_lang::{msg_toy_schema, Fact, ValueCtx};
+
+#[test]
+fn outcome_monad_and_minimax_laws_hold() {
+    let inc = |x: S| Outcome::unit(s(x.n + 1));
+    let split_must = |x: S| Outcome::must([Outcome::unit(s(x.n)), Outcome::unit(s(x.n + 10))]);
+    let split_may = |x: S| Outcome::may([Outcome::unit(s(x.n)), Outcome::unit(stop(x.n + 100))]);
+
+    // Left and right unit
+    assert_eq!(Outcome::unit(s(3)).then(&split_must), split_must(s(3)));
+    assert_eq!(split_may(s(3)).then(&Outcome::unit), split_may(s(3)));
+    // Associativity
+    let m = Outcome::may([Outcome::unit(s(1)), Outcome::must([Outcome::unit(s(2)), Outcome::unit(stop(9))])]);
+    assert_eq!(
+        m.clone().then(&split_must).then(&inc),
+        m.then(&|x| split_must(x).then(&inc))
+    );
+
+    // 3-valued minimax laws
+    let id = |v: &Verdict| *v;
+    assert_eq!(verdict_of(&Outcome::Empty, &id), Verdict::Pass);
+    assert_eq!(
+        verdict_of(&Outcome::must([Outcome::unit(Verdict::Fail), Outcome::unit(Verdict::Pass)]), &id),
+        Verdict::Fail
+    );
+    assert_eq!(
+        verdict_of(&Outcome::may([Outcome::unit(Verdict::Fail), Outcome::unit(Verdict::Pass)]), &id),
+        Verdict::CannotTell
+    );
+    assert_eq!(
+        verdict_of(&Outcome::may([Outcome::unit(Verdict::Fail), Outcome::unit(Verdict::Fail)]), &id),
+        Verdict::Fail
+    );
+    assert_eq!(
+        verdict_of(&Outcome::may([Outcome::unit(Verdict::Pass), Outcome::unit(Verdict::Pass)]), &id),
+        Verdict::Pass
+    );
+    // Nested game: Hidden [ Opponent [Fail, Pass], Opponent [Pass, Pass] ] = CannotTell
+    let nested = Outcome::may([
+        Outcome::must([Outcome::unit(Verdict::Fail), Outcome::unit(Verdict::Pass)]),
+        Outcome::must([Outcome::unit(Verdict::Pass), Outcome::unit(Verdict::Pass)]),
+    ]);
+    assert_eq!(verdict_of(&nested, &id), Verdict::CannotTell);
+    // Nested game: Opponent [ Hidden [Fail, Fail], Pass ] = Fail
+    let forced = Outcome::must([
+        Outcome::may([Outcome::unit(Verdict::Fail), Outcome::unit(Verdict::Fail)]),
+        Outcome::unit(Verdict::Pass),
+    ]);
+    assert_eq!(verdict_of(&forced, &id), Verdict::Fail);
+
+    // Minimax monotonicity: sharpening any leaf (CannotTell -> Pass|Fail) never flips Pass <-> Fail.
+    let all_v = [Verdict::CannotTell, Verdict::Pass, Verdict::Fail];
+    for mode in [Mode::Must, Mode::May] {
+        for &a in &all_v {
+            for &b in &all_v {
+                let coarse = verdict_of(&Outcome::fork(mode, [Outcome::unit(a), Outcome::unit(b)]), &id);
+                for &a2 in &all_v {
+                    for &b2 in &all_v {
+                        if a.leq(a2) && b.leq(b2) {
+                            let sharp = verdict_of(&Outcome::fork(mode, [Outcome::unit(a2), Outcome::unit(b2)]), &id);
+                            assert!(
+                                coarse.leq(sharp),
+                                "{mode:?}({a:?},{b:?})={coarse:?} flipped to {sharp:?} on ({a2:?},{b2:?})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two sibling branches reaching the same loop head both evaluate honestly
+/// (ancestor stack pops on exit), while a true cycle yields `Empty`.
+#[test]
+fn star_outcome_handles_cycles_and_shared_sibling_states() {
+    let trip = |x: S| {
+        if x.n == 0 {
+            // Two sibling `May` branches both step to state 1
+            Outcome::may([Outcome::unit(Trip::Again(s(1))), Outcome::unit(Trip::Again(s(1)))])
+        } else {
+            // State 1 either leaves as Fail(1) or cycles back to 1
+            Outcome::may([Outcome::unit(Trip::Out(x.clone())), Outcome::unit(Trip::Again(s(1)))])
+        }
+    };
+    let out = star_outcome(s(0), &|x| x.n, &trip, 16, &|x| x);
+    // Both sibling arms reach Out(1); cycling back to 1 yields Empty -> verdict is Fail!
+    assert_eq!(verdict_of(&out, &|x| if x.n == 1 { Verdict::Fail } else { Verdict::Pass }), Verdict::Fail);
+}
+
+#[test]
+fn core_definitional_interpreter_scores_must_may_loops_and_calls() {
+    let schema = msg_toy_schema();
+    let mut fns = BTreeMap::new();
+    fns.insert(
+        "clear_name".into(),
+        Core::Seq(vec![Core::write("name", Fact::Absent), Core::Jump(Jump::Return)]),
+    );
+
+    // 1. `if kind == "hi" { clear_name() }` (Must) -> Fail
+    let must_bug = Core::Branch(
+        Mode::Must,
+        vec![
+            Core::Seq(vec![
+                Core::Assume(Cond::FieldEq("kind".into(), "hi".into())),
+                Core::Call("clear_name".into()),
+            ]),
+            Core::Seq(vec![
+                Core::Assume(Cond::FieldNe("kind".into(), "hi".into())),
+                Core::skip(),
+            ]),
+        ],
+    );
+    let (v, r) = eval_core(&schema, &fns, &must_bug, ValueCtx::default(), "must_bug");
+    assert_eq!(v, Verdict::Fail, "{:?}", r.findings);
+    assert!(r.fails().any(|f| f.field == "name"));
+
+    // 2. `if secret() { kind="hi"; name=None } else { kind="bye"; name=None }` (May) -> CannotTell
+    let may_mixed = Core::Branch(
+        Mode::May,
+        vec![
+            Core::Seq(vec![Core::write("kind", Fact::Lit("hi".into())), Core::write("name", Fact::Absent)]),
+            Core::Seq(vec![Core::write("kind", Fact::Lit("bye".into())), Core::write("name", Fact::Absent)]),
+        ],
+    );
+    let (v, r) = eval_core(&schema, &fns, &may_mixed, ValueCtx::default(), "may_mixed");
+    assert_eq!(v, Verdict::CannotTell, "{:?}", r.findings);
+    assert!(r.ok(), "mixed May never falsely fails: {:?}", r.findings);
+
+    // 3. `if secret() { kind="hi"; name=None } else { kind="nope" }` (May, both bad) -> Fail
+    let may_both_bad = Core::Branch(
+        Mode::May,
+        vec![
+            Core::Seq(vec![Core::write("kind", Fact::Lit("hi".into())), Core::write("name", Fact::Absent)]),
+            Core::write("kind", Fact::Lit("nope".into())),
+        ],
+    );
+    let (v, r) = eval_core(&schema, &fns, &may_both_bad, ValueCtx::default(), "may_both_bad");
+    assert_eq!(v, Verdict::Fail, "{:?}", r.findings);
+    assert!(!r.ok());
+
+    // 4. Loop with `Break` that fixes `name` -> Pass
+    let fixing_loop = Core::Seq(vec![
+        Core::write("kind", Fact::Lit("hi".into())),
+        Core::write("name", Fact::Absent),
+        Core::Loop {
+            label: None,
+            body: Box::new(Core::Seq(vec![
+                Core::write("name", Fact::Lit("Ada".into())),
+                Core::Jump(Jump::Break(None)),
+            ])),
+        },
+    ]);
+    let (v, r) = eval_core(&schema, &fns, &fixing_loop, ValueCtx::default(), "fixing_loop");
+    assert_eq!(v, Verdict::Pass, "{:?}", r.findings);
+    assert!(r.findings.is_empty());
+
+    // 5. `Write(All, Reset)` wipes prior fields
+    let reset_prog = Core::Seq(vec![
+        Core::write("kind", Fact::Lit("nope".into())),
+        Core::reset(),
+        Core::write("kind", Fact::Lit("bye".into())),
+    ]);
+    let (v, _) = eval_core(&schema, &fns, &reset_prog, ValueCtx::default(), "reset");
+    assert_eq!(v, Verdict::Pass);
+
+    // 6. `CopyField` copies slot
+    let copy_prog = Core::Seq(vec![
+        Core::write("kind", Fact::Lit("hi".into())),
+        Core::Write(Target::Field("name".into()), Rhs::CopyField("kind".into())),
+    ]);
+    let (v, _) = eval_core(&schema, &fns, &copy_prog, ValueCtx::default(), "copy");
+    assert_eq!(v, Verdict::Pass);
+}

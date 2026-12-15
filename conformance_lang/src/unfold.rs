@@ -15,9 +15,10 @@ use syn::{
 };
 
 use crate::absval::{Atom, Partial, Slot as PhotoSlot};
+use crate::core::eval_outcome_report;
 use crate::ir::{Schema, ValueCtx};
 use crate::observe::Fact;
-use crate::step::{or, star, then, unit, Flow, Trip};
+use crate::step::{star_outcome, Flow, Mode, Outcome, Trip};
 use crate::{eval_rewrites, eval_schema, CheckReport, Finding, Skip};
 
 const FOLLOW_DEPTH: usize = 8;
@@ -456,10 +457,25 @@ struct Engine<'a> {
 /// Parse `source`, observe every fn that rewrites a value of `schema`'s type.
 /// `#[except("…")]` sites are omitted here (still in the follow map).
 pub fn unfold(schema: &Schema, source: &str) -> Result<Vec<Observation>, String> {
-    Ok(unfold_ex(schema, source)?.0)
+    let (outcomes, _) = unfold_outcomes_ex(schema, source)?;
+    Ok(outcomes
+        .into_iter()
+        .flat_map(Outcome::into_leaves)
+        .collect())
 }
 
-fn unfold_ex(schema: &Schema, source: &str) -> Result<(Vec<Observation>, Vec<Skip>), String> {
+/// Like [`unfold`], preserving each site's `Must` / `May` [`Outcome`] tree.
+pub fn unfold_outcomes(
+    schema: &Schema,
+    source: &str,
+) -> Result<Vec<Outcome<Observation>>, String> {
+    Ok(unfold_outcomes_ex(schema, source)?.0)
+}
+
+fn unfold_outcomes_ex(
+    schema: &Schema,
+    source: &str,
+) -> Result<(Vec<Outcome<Observation>>, Vec<Skip>), String> {
     let file: syn::File = parse_str(source).map_err(|e| e.to_string())?;
     let fns = collect_fns(&file, schema);
     Ok(unfold_sites(schema, &fns, &fns))
@@ -471,7 +487,7 @@ fn unfold_sites(
     schema: &Schema,
     sites: &BTreeMap<String, Vec<FnDef>>,
     fns: &BTreeMap<String, Vec<FnDef>>,
-) -> (Vec<Observation>, Vec<Skip>) {
+) -> (Vec<Outcome<Observation>>, Vec<Skip>) {
     let mut skipped = Vec::new();
     let mut out = Vec::new();
     for def in sites.values().flatten() {
@@ -493,7 +509,10 @@ fn unfold_sites(
             vals: BTreeMap::new(),
             self_is_schema: def.impl_ty.as_deref() == Some(schema.name.as_str()),
         };
-        out.extend(engine.run(def));
+        let site_out = engine.run(def);
+        if !site_out.is_empty() {
+            out.push(site_out);
+        }
     }
     // Every place a value of the Schema's type is built, in any fn.
     for def in sites.values().flatten() {
@@ -522,7 +541,7 @@ struct Builds<'a> {
     schema: &'a Schema,
     fns: &'a BTreeMap<String, Vec<FnDef>>,
     def: &'a FnDef,
-    out: Vec<Observation>,
+    out: Vec<Outcome<Observation>>,
 }
 
 impl<'a> Builds<'a> {
@@ -568,17 +587,17 @@ impl<'a> Builds<'a> {
     /// A value made here, not bound: score it as it is made.
     fn standalone(&mut self, expr: &Expr) {
         let label = format!("{}.built", self.def.name);
-        let found: Vec<Observation> = self
+        let found = self
             .engine("__value")
             .apply_value(expr, ValueCtx::default())
-            .into_iter()
-            .map(|p| Observation {
+            .map(&mut |p| Observation {
                 label: label.clone(),
                 ctx: p.ctx,
                 rewrites: p.rewrites,
-            })
-            .collect();
-        self.out.extend(found);
+            });
+        if !found.is_empty() {
+            self.out.push(found);
+        }
     }
 
     /// `tail`: this block's value is what the fn returns.
@@ -591,17 +610,17 @@ impl<'a> Builds<'a> {
                         let followed_already = self.def.is_tuple && name == self.def.subject;
                         if self.builds(&init.expr, typed) && !followed_already {
                             let label = format!("{}.let {name}", self.def.name);
-                            let found: Vec<Observation> = self
+                            let found = self
                                 .engine(&name)
                                 .exec_seq(&block.stmts[i..], ValueCtx::default(), label, tail)
-                                .into_iter()
-                                .map(|p| Observation {
+                                .map(&mut |p| Observation {
                                     label: p.label,
                                     ctx: p.ctx,
                                     rewrites: p.rewrites,
-                                })
-                                .collect();
-                            self.out.extend(found);
+                                });
+                            if !found.is_empty() {
+                                self.out.push(found);
+                            }
                             continue;
                         }
                     }
@@ -727,17 +746,31 @@ fn find_ctor<'a>(fns: &'a BTreeMap<String, Vec<FnDef>>, name: &str) -> Option<&'
     made.next().is_none().then_some(one)
 }
 
+fn score_observation(schema: &Schema, ob: &Observation) -> CheckReport {
+    let mut r = ob.rewrites.clone();
+    r.merge(eval_schema(schema, &ob.ctx, Some(&ob.label)));
+    r
+}
+
+fn outcome_matches_name(out: &Outcome<Observation>, name: &str, prefix: &str) -> bool {
+    match out {
+        Outcome::Empty => false,
+        Outcome::Leaf(ob) => ob.label == name || ob.label.starts_with(prefix),
+        Outcome::Must(xs) | Outcome::May(xs) => {
+            xs.iter().any(|o| outcome_matches_name(o, name, prefix))
+        }
+    }
+}
+
 pub fn eval_unfold(schema: &Schema, source: &str) -> Result<CheckReport, String> {
-    let (obs, skipped) = unfold_ex(schema, source)?;
+    let (outcomes, skipped) = unfold_outcomes_ex(schema, source)?;
     let mut report = CheckReport {
         skipped,
         ..CheckReport::default()
     };
-    for ob in obs {
-        report.merge(ob.rewrites);
-        report
-            .findings
-            .extend(eval_schema(schema, &ob.ctx, Some(&ob.label)).findings);
+    for out in &outcomes {
+        let (_, r) = eval_outcome_report(schema, out, &|ob| score_observation(schema, ob));
+        report.merge(r);
     }
     Ok(report)
 }
@@ -745,7 +778,7 @@ pub fn eval_unfold(schema: &Schema, source: &str) -> Result<CheckReport, String>
 /// Unfold `source`, eval only paths that belong to `name` (and its `then`/`else` crumbs).
 /// Callees followed from that fn are included; other top-level fns are not.
 pub fn eval_unfold_named(schema: &Schema, source: &str, name: &str) -> Result<CheckReport, String> {
-    let (obs, skipped) = unfold_ex(schema, source)?;
+    let (outcomes, skipped) = unfold_outcomes_ex(schema, source)?;
     if let Some(s) = skipped.iter().find(|s| s.site == name) {
         return Ok(CheckReport {
             skipped: vec![s.clone()],
@@ -755,13 +788,11 @@ pub fn eval_unfold_named(schema: &Schema, source: &str, name: &str) -> Result<Ch
     let mut report = CheckReport::default();
     let prefix = format!("{name}.");
     let mut any = false;
-    for ob in obs {
-        if ob.label == name || ob.label.starts_with(&prefix) {
+    for out in &outcomes {
+        if outcome_matches_name(out, name, &prefix) {
             any = true;
-            report.merge(ob.rewrites);
-            report
-                .findings
-                .extend(eval_schema(schema, &ob.ctx, Some(&ob.label)).findings);
+            let (_, r) = eval_outcome_report(schema, out, &|ob| score_observation(schema, ob));
+            report.merge(r);
         }
     }
     if !any {
@@ -805,15 +836,14 @@ pub fn eval_files(schema: &Schema, paths: &[PathBuf]) -> Result<CheckReport, Str
         files.push((path, here));
     }
     for (path, sites) in files {
-        let (obs, skipped) = unfold_sites(schema, &sites, &fns);
+        let (outcomes, skipped) = unfold_sites(schema, &sites, &fns);
         let mut one = CheckReport {
             skipped,
             ..CheckReport::default()
         };
-        for ob in obs {
-            one.merge(ob.rewrites);
-            one.findings
-                .extend(eval_schema(schema, &ob.ctx, Some(&ob.label)).findings);
+        for out in &outcomes {
+            let (_, r) = eval_outcome_report(schema, out, &|ob| score_observation(schema, ob));
+            one.merge(r);
         }
         let file = path.display().to_string();
         for f in &mut one.findings {
@@ -1038,46 +1068,54 @@ fn type_last_ident(ty: &Type) -> Option<String> {
 }
 
 impl Engine<'_> {
-    fn run(&self, def: &FnDef) -> Vec<Observation> {
+    fn run(&self, def: &FnDef) -> Outcome<Observation> {
         self.exec_block(&def.block, ValueCtx::default(), def.name.clone(), true)
-            .into_iter()
-            .map(|p| Observation {
+            .map(&mut |p| Observation {
                 label: p.label,
                 ctx: p.ctx,
                 rewrites: p.rewrites,
             })
-            .collect()
     }
 
     /// `ends_fn`: this block's last line is the fn's value. Only then is a
     /// trailing expression a return. The same line at the end of an `if` or a
     /// loop body in the middle of the fn is just the last thing that block does.
-    fn exec_block(&self, block: &Block, ctx: ValueCtx, label: String, ends_fn: bool) -> Vec<Path> {
+    fn exec_block(
+        &self,
+        block: &Block,
+        ctx: ValueCtx,
+        label: String,
+        ends_fn: bool,
+    ) -> Outcome<Path> {
         self.exec_seq(&block.stmts, ctx, label, ends_fn)
     }
 
-    fn exec_seq(&self, stmts: &[Stmt], ctx: ValueCtx, label: String, ends_fn: bool) -> Vec<Path> {
+    fn exec_seq(
+        &self,
+        stmts: &[Stmt],
+        ctx: ValueCtx,
+        label: String,
+        ends_fn: bool,
+    ) -> Outcome<Path> {
         let Some((head, tail)) = stmts.split_first() else {
-            return vec![Path::at(ctx, label, false)];
+            return Outcome::unit(Path::at(ctx, label, false));
         };
         // The rest of the block, on each path the first line leaves going on.
         // A path keeps the findings it made on the way.
-        let rest = |p: Path| -> Vec<Path> {
+        let rest = |p: Path| -> Outcome<Path> {
             if tail.is_empty() {
-                return unit(p);
+                return Outcome::unit(p);
             }
             let prior = p.rewrites;
             self.exec_seq(tail, p.ctx, p.label, ends_fn)
-                .into_iter()
-                .map(|mut kid| {
+                .map(&mut |mut kid| {
                     let mut rewrites = prior.clone();
                     rewrites.merge(std::mem::take(&mut kid.rewrites));
                     kid.rewrites = rewrites;
                     kid
                 })
-                .collect()
         };
-        let continue_with = |paths: Vec<Path>| then(paths, rest);
+        let continue_with = |paths: Outcome<Path>| paths.then(&rest);
 
         match head {
             Stmt::Expr(expr, semi) => {
@@ -1089,15 +1127,15 @@ impl Engine<'_> {
             Stmt::Macro(m) => {
                 let mut scan = self.scan();
                 scan.visit_macro(&m.mac);
-                continue_with(vec![Path::at(self.forget(ctx, &scan), label, false)])
+                continue_with(Outcome::unit(Path::at(self.forget(ctx, &scan), label, false)))
             }
-            _ => continue_with(vec![Path::at(ctx, label, false)]),
+            _ => continue_with(Outcome::unit(Path::at(ctx, label, false))),
         }
     }
 
-    fn exec_local(&self, local: &syn::Local, ctx: ValueCtx, label: String) -> Vec<Path> {
+    fn exec_local(&self, local: &syn::Local, ctx: ValueCtx, label: String) -> Outcome<Path> {
         let Some(init) = &local.init else {
-            return vec![Path::at(ctx, label, false)];
+            return Outcome::unit(Path::at(ctx, label, false));
         };
         let pat = match &local.pat {
             Pat::Type(typed) => &*typed.pat,
@@ -1108,66 +1146,82 @@ impl Engine<'_> {
             self.apply_value(&init.expr, ctx)
         } else if self.moves_away(&init.expr) {
             // `let r = send(m);`: it leaves here, as it is now.
-            return vec![Path::at(ctx, label, true)];
+            return Outcome::unit(Path::at(ctx, label, true));
         } else {
             // Something else is bound, but getting it may write the subject.
             match self.try_follow(called(&init.expr), ctx.clone()) {
                 Some(paths) => paths,
-                None => vec![Path::at(self.unread(&init.expr, ctx), String::new(), false)],
+                None => Outcome::unit(Path::at(self.unread(&init.expr, ctx), String::new(), false)),
             }
         };
-        paths
-            .into_iter()
-            .map(|mut p| {
-                p.label = label.clone();
-                p.done = false;
-                p
-            })
-            .collect()
+        paths.map(&mut |mut p| {
+            p.label = label.clone();
+            p.done = false;
+            p
+        })
     }
 
-    fn exec_if(&self, i: &syn::ExprIf, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
+    fn exec_if(
+        &self,
+        i: &syn::ExprIf,
+        ctx: ValueCtx,
+        label: String,
+        as_return: bool,
+    ) -> Outcome<Path> {
         // A test that is a literal runs as the literal says: the other branch
         // is not a path.
         if let Some(runs) = literal_bool(&i.cond) {
-            let mut paths = if runs {
+            let paths = if runs {
                 self.exec_block(&i.then_branch, ctx, label, as_return)
             } else {
                 match &i.else_branch {
                     Some((_, e)) => self.exec_expr(e, ctx, label, as_return),
-                    None => vec![Path::at(ctx, label, false)],
+                    None => Outcome::unit(Path::at(ctx, label, false)),
                 }
             };
-            if as_return {
-                for p in &mut paths {
+            return if as_return {
+                paths.map(&mut |mut p| {
                     p.done = true;
-                }
-            }
-            return paths;
+                    p
+                })
+            } else {
+                paths
+            };
         }
         // The test itself may write (`if let Some(n) = m.name.take()`).
         let ctx = self.unread(&i.cond, ctx);
-        let (thens, elses) = self.cond_paths(&i.cond, ctx, &label);
-        let entered = |side: Vec<(ValueCtx, String)>| -> Vec<Path> {
-            side.into_iter().map(|(c, l)| Path::at(c, l, false)).collect()
+        let (mode, thens, elses) = self.cond_paths(&i.cond, ctx, &label);
+        let entered = |side: Vec<(ValueCtx, String)>| -> Outcome<Path> {
+            Outcome::fork(
+                mode,
+                side.into_iter().map(|(c, l)| Outcome::unit(Path::at(c, l, false))),
+            )
         };
-        let then_ps = then(entered(thens), |p| {
+        let then_ps = entered(thens).then(&|p| {
             self.exec_block(&i.then_branch, p.ctx, p.label, as_return)
         });
         let else_ps = match &i.else_branch {
-            Some((_, e)) => then(entered(elses), |p| self.exec_expr(e, p.ctx, p.label, as_return)),
+            Some((_, e)) => entered(elses).then(&|p| self.exec_expr(e, p.ctx, p.label, as_return)),
             None => entered(elses),
         };
-        let mut both = or(then_ps, else_ps);
+        let both = Outcome::fork(mode, [then_ps, else_ps]);
         if as_return {
-            for p in &mut both {
+            both.map(&mut |mut p| {
                 p.done = true;
-            }
+                p
+            })
+        } else {
+            both
         }
-        both
     }
 
-    fn exec_expr(&self, expr: &Expr, ctx: ValueCtx, label: String, as_return: bool) -> Vec<Path> {
+    fn exec_expr(
+        &self,
+        expr: &Expr,
+        ctx: ValueCtx,
+        label: String,
+        as_return: bool,
+    ) -> Outcome<Path> {
         match expr {
             Expr::If(i) => self.exec_if(i, ctx, label, as_return),
             Expr::While(w) => match literal_bool(&w.cond) {
@@ -1179,7 +1233,7 @@ impl Engine<'_> {
                     (ctx, label),
                     as_return,
                 ),
-                Some(false) => vec![Path::at(ctx, label, as_return)],
+                Some(false) => Outcome::unit(Path::at(ctx, label, as_return)),
                 None => self.exec_loop(
                     Trips::While(&w.cond),
                     &w.body,
@@ -1190,7 +1244,7 @@ impl Engine<'_> {
             },
             Expr::ForLoop(f) => match literal_range_enters(&f.expr) {
                 // an empty literal range never enters; a non-empty one always does
-                Some(false) => vec![Path::at(ctx, label, as_return)],
+                Some(false) => Outcome::unit(Path::at(ctx, label, as_return)),
                 entered => self.exec_loop(
                     if entered == Some(true) {
                         Trips::AtLeastOnce
@@ -1204,60 +1258,63 @@ impl Engine<'_> {
                 ),
             },
             Expr::Match(m) => self.exec_match(m, ctx, label, as_return),
-            Expr::Loop(l) => {
-                self.exec_loop(Trips::Always, &l.body, loop_name(&l.label), (ctx, label), as_return)
-            }
-            Expr::Break(b) => vec![Path {
+            Expr::Loop(l) => self.exec_loop(
+                Trips::Always,
+                &l.body,
+                loop_name(&l.label),
+                (ctx, label),
+                as_return,
+            ),
+            Expr::Break(b) => Outcome::unit(Path {
                 jump: Some(Jump::Break(jump_name(&b.label))),
                 ..Path::at(ctx, label, false)
-            }],
-            Expr::Continue(c) => vec![Path {
+            }),
+            Expr::Continue(c) => Outcome::unit(Path {
                 jump: Some(Jump::Continue(jump_name(&c.label))),
                 ..Path::at(ctx, label, false)
-            }],
+            }),
             Expr::Block(b) => {
-                let mut ps = self.exec_block(&b.block, ctx, label, as_return);
+                let ps = self.exec_block(&b.block, ctx, label, as_return);
                 if as_return {
-                    for p in &mut ps {
-                        p.done = true;
-                    }
-                }
-                ps
-            }
-            Expr::Return(r) => match &r.expr {
-                Some(e) => self
-                    .apply_value(e, ctx)
-                    .into_iter()
-                    .map(|mut p| {
-                        p.label = label.clone();
+                    ps.map(&mut |mut p| {
                         p.done = true;
                         p
                     })
-                    .collect(),
-                None => vec![Path::at(ctx, label, true)],
+                } else {
+                    ps
+                }
+            }
+            Expr::Return(r) => match &r.expr {
+                Some(e) => self.apply_value(e, ctx).map(&mut |mut p| {
+                    p.label = label.clone();
+                    p.done = true;
+                    p
+                }),
+                None => Outcome::unit(Path::at(ctx, label, true)),
             },
             Expr::Assign(a) => {
-                let mut ps = self.exec_assign(a, ctx, label);
+                let ps = self.exec_assign(a, ctx, label);
                 if as_return {
-                    for p in &mut ps {
+                    ps.map(&mut |mut p| {
                         p.done = true;
-                    }
+                        p
+                    })
+                } else {
+                    ps
                 }
-                ps
             }
             _ => {
                 // Handed away whole: it leaves here, as it is now.
                 if !as_return && self.moves_away(expr) {
-                    return vec![Path::at(ctx, label, true)];
+                    return Outcome::unit(Path::at(ctx, label, true));
                 }
-                let mut ps = self.apply_value(expr, ctx);
-                for p in &mut ps {
+                self.apply_value(expr, ctx).map(&mut |mut p| {
                     p.label = label.clone();
                     if as_return {
                         p.done = true;
                     }
-                }
-                ps
+                    p
+                })
             }
         }
     }
@@ -1283,22 +1340,28 @@ impl Engine<'_> {
     }
 
     /// A `match` in statement position: an `if` with more arms. Each arm is a
-    /// path. A string pattern on a field narrows the photo as a test does, and
-    /// what it takes is gone for the arms below — unless a guard lets the arm
-    /// decline. A pattern the walk cannot read may match or not.
+    /// path. A string pattern on a Schema field narrows as a test does (`Must`),
+    /// and what it takes is gone for the arms below — unless a guard lets the
+    /// arm decline (making the fork `May`). An unread scrutinee is `May`.
     fn exec_match(
         &self,
         m: &syn::ExprMatch,
         ctx: ValueCtx,
         label: String,
         as_return: bool,
-    ) -> Vec<Path> {
+    ) -> Outcome<Path> {
         let ctx = self.unread(&m.expr, ctx);
         let field = resolve_field(&m.expr, Some(self.subject), &BTreeMap::new())
             .filter(|f| self.has_field(f));
+        let has_guard = m.arms.iter().any(|a| a.guard.is_some());
+        let mode = if field.is_some() && !has_guard {
+            Mode::Must
+        } else {
+            Mode::May
+        };
         // What no arm above has taken. `None`: nothing is left to match.
         let mut left = Some(ctx);
-        let mut out = Vec::new();
+        let mut arms_out = Vec::new();
         for (i, arm) in m.arms.iter().enumerate() {
             let Some(open) = left.clone() else { break };
             // One path per value the pattern names: `"hi" | "bye"` is two.
@@ -1322,20 +1385,21 @@ impl Engine<'_> {
                 if let Some((_, guard)) = &arm.guard {
                     ctx = self.unread(guard, ctx);
                 }
-                let at = if many { format!("{label}.arm{i}.{j}") } else { format!("{label}.arm{i}") };
-                out = or(out, self.exec_expr(&arm.body, ctx, at, as_return));
+                let at = if many {
+                    format!("{label}.arm{i}.{j}")
+                } else {
+                    format!("{label}.arm{i}")
+                };
+                arms_out.push(self.exec_expr(&arm.body, ctx, at, as_return));
             }
         }
-        out
+        Outcome::fork(mode, arms_out)
     }
 
-    /// Path split, for a loop. A trip round the body is one more path, with
-    /// the same standing as a branch of an `if`: nothing is unioned. The photos
-    /// at the top of the loop are collected until a trip brings back one that
-    /// was already there — then every way of leaving has been seen.
-    ///
-    /// A path leaves by the test failing, by `break`, or by `return`. `loop`
-    /// has no test, so it has no path that skips the body.
+    /// Path split, for a loop. A trip round the body is one more branch (`Must`
+    /// when the condition reads a Schema field, `May` when unread). Back-edges
+    /// to an active loop head yield `Empty`. Past `LOOP_PHOTOS`, only fields
+    /// the loop body can write are forgotten.
     fn exec_loop(
         &self,
         trips: Trips<'_>,
@@ -1343,93 +1407,100 @@ impl Engine<'_> {
         name: Option<String>,
         (ctx, label): (ValueCtx, String),
         ends_fn: bool,
-    ) -> Vec<Path> {
+    ) -> Outcome<Path> {
         let inside = format!("{label}.loop");
+        let mut body_scan = self.scan();
+        body_scan.visit_block(body);
+
         // For `AtLeastOnce`, only the entry is forced through the body; what
         // comes back to the top afterwards may leave, like `Maybe`.
         let entered = std::cell::Cell::new(false);
-        // One trip from a photo at the top: the paths that leave, and the
-        // paths that come back round.
-        let trip = |top: Path| -> Vec<Trip<Path>> {
+        let trip = |top: Path| -> Outcome<Trip<Path>> {
             let first = !entered.replace(true);
-            let (stay, leave) = match trips {
+            let (mode, stay, leave) = match trips {
                 Trips::While(cond) => {
                     self.cond_paths(cond, self.unread(cond, top.ctx.clone()), &top.label)
                 }
                 Trips::Maybe => (
+                    Mode::May,
                     vec![(top.ctx.clone(), String::new())],
                     vec![(top.ctx.clone(), String::new())],
                 ),
-                Trips::AtLeastOnce if first => {
-                    (vec![(top.ctx.clone(), String::new())], vec![])
-                }
+                Trips::AtLeastOnce if first => (
+                    Mode::Must,
+                    vec![(top.ctx.clone(), String::new())],
+                    vec![],
+                ),
                 Trips::AtLeastOnce => (
+                    Mode::May,
                     vec![(top.ctx.clone(), String::new())],
                     vec![(top.ctx.clone(), String::new())],
                 ),
-                Trips::Always => (vec![(top.ctx.clone(), String::new())], vec![]),
+                Trips::Always => (Mode::Must, vec![(top.ctx.clone(), String::new())], vec![]),
             };
-            let mut next = Vec::new();
+            let mut branches = Vec::new();
             for (ctx, _) in leave {
-                next.push(Trip::Out(Path {
+                branches.push(Outcome::unit(Trip::Out(Path {
                     rewrites: top.rewrites.clone(),
                     ..Path::at(ctx, top.label.clone(), false)
-                }));
+                })));
             }
             for (ctx, _) in stay {
-                for mut p in self.exec_seq(&body.stmts, ctx, inside.clone(), false) {
-                    let mut rewrites = top.rewrites.clone();
-                    add_new(&mut rewrites, std::mem::take(&mut p.rewrites));
-                    p.rewrites = rewrites;
-                    next.push(match p.jump.take() {
-                        Some(jump) if !jump.is_for(&name) => {
-                            // It names a loop further out. Carry it there.
-                            p.jump = Some(jump);
-                            Trip::Out(p)
-                        }
-                        Some(Jump::Break(_)) => Trip::Out(p),
-                        None if p.done => Trip::Out(p),
-                        Some(Jump::Continue(_)) | None => {
-                            p.label = inside.clone();
-                            Trip::Again(p)
+                let body_out = self
+                    .exec_seq(&body.stmts, ctx, inside.clone(), false)
+                    .map(&mut |mut p| {
+                        let mut rewrites = top.rewrites.clone();
+                        add_new(&mut rewrites, std::mem::take(&mut p.rewrites));
+                        p.rewrites = rewrites;
+                        match p.jump.take() {
+                            Some(jump) if !jump.is_for(&name) => {
+                                // It names a loop further out. Carry it there.
+                                p.jump = Some(jump);
+                                Trip::Out(p)
+                            }
+                            Some(Jump::Break(_)) => Trip::Out(p),
+                            None if p.done => Trip::Out(p),
+                            Some(Jump::Continue(_)) | None => {
+                                p.label = inside.clone();
+                                Trip::Again(p)
+                            }
                         }
                     });
-                }
+                branches.push(body_out);
             }
-            next
+            Outcome::fork(mode, branches)
         };
-        // Still new photos, and no end in sight: what the rest of the loop
-        // writes is not known. Forget, and keep what was found.
-        let widen = |top: Path, waiting: Vec<Path>| -> Path {
-            let mut rewrites = top.rewrites;
-            for unrun in waiting {
-                add_new(&mut rewrites, unrun.rewrites);
-            }
+        // Past the cap: forget ONLY fields the loop body can write — untouched
+        // fields set before the loop stay known.
+        let widen = |top: Path| -> Path {
             Path {
-                rewrites,
-                ..Path::at(self.forget_all(top.ctx), inside.clone(), false)
+                rewrites: top.rewrites,
+                ..Path::at(self.forget(top.ctx, &body_scan), inside.clone(), false)
             }
         };
         let key = |p: &Path| TopKey(p.ctx.clone(), p.rewrites.findings.clone());
-        let mut out = star(Path::at(ctx, label, false), key, trip, LOOP_PHOTOS, widen);
+        let out = star_outcome(Path::at(ctx, label, false), &key, &trip, LOOP_PHOTOS, &widen);
 
         if ends_fn {
-            for p in out.iter_mut().filter(|p| p.jump.is_none()) {
-                p.done = true;
-            }
+            out.map(&mut |mut p| {
+                if p.jump.is_none() {
+                    p.done = true;
+                }
+                p
+            })
+        } else {
+            out
         }
-        out
     }
 
-    fn exec_assign(&self, a: &syn::ExprAssign, ctx: ValueCtx, label: String) -> Vec<Path> {
+    fn exec_assign(&self, a: &syn::ExprAssign, ctx: ValueCtx, label: String) -> Outcome<Path> {
         if let Expr::Field(f) = &*a.left {
             if is_subject(&f.base, self.subject) {
                 let name = member_name(&f.member);
                 if self.has_field(&name) {
                     return self
                         .observe_write(&name, &a.right, ctx)
-                        .into_iter()
-                        .map(|(pre, write)| {
+                        .map(&mut |(pre, write)| {
                             let rewrites =
                                 eval_rewrites(self.schema, &pre, &name, &write, Some(&label));
                             // The right-hand side may write too (`m.a = m.b.take()`).
@@ -1439,53 +1510,48 @@ impl Engine<'_> {
                                 rewrites,
                                 ..Path::at(after, label.clone(), false)
                             }
-                        })
-                        .collect();
+                        });
                 }
             }
         }
         if is_subject(&a.left, self.subject) {
-            return self
-                .apply_value(&a.right, ctx)
-                .into_iter()
-                .map(|mut p| {
-                    p.label = label.clone();
-                    p.done = false;
-                    p
-                })
-                .collect();
+            return self.apply_value(&a.right, ctx).map(&mut |mut p| {
+                p.label = label.clone();
+                p.done = false;
+                p
+            });
         }
         // Some other place: a member deeper than a field, an index, or not the
         // subject at all. The walk does not model it, so it does not keep it.
         let mut scan = self.scan();
         scan.visit_expr_assign(a);
-        vec![Path::at(self.forget(ctx, &scan), label, false)]
+        Outcome::unit(Path::at(self.forget(ctx, &scan), label, false))
     }
 
-    fn apply_value(&self, whole: &Expr, ctx: ValueCtx) -> Vec<Path> {
+    fn apply_value(&self, whole: &Expr, ctx: ValueCtx) -> Outcome<Path> {
         let expr = called(whole);
         if is_default(expr) {
-            return vec![Path::at(self.forget_all(ctx), String::new(), false)];
+            return Outcome::unit(Path::at(self.forget_all(ctx), String::new(), false));
         }
         if let Expr::Struct(s) = expr {
-            return vec![Path::at(self.apply_struct(s, ctx), String::new(), false)];
+            return Outcome::unit(Path::at(self.apply_struct(s, ctx), String::new(), false));
         }
-        if let Some(ps) = self.try_follow(expr, ctx.clone()).or_else(|| self.follow_ctor(expr)) {
-            return ps
-                .into_iter()
-                .map(|mut p| {
-                    p.done = false;
-                    p
-                })
-                .collect();
+        if let Some(ps) = self
+            .try_follow(expr, ctx.clone())
+            .or_else(|| self.follow_ctor(expr))
+        {
+            return ps.map(&mut |mut p| {
+                p.done = false;
+                p
+            });
         }
-        vec![Path::at(self.unread(whole, ctx), String::new(), false)]
+        Outcome::unit(Path::at(self.unread(whole, ctx), String::new(), false))
     }
 
     /// `Msg::new("hi", None)`: follow the constructor, with each parameter
     /// bound to what it was given. What it returns is a new value: the photo
     /// starts from nothing known.
-    fn follow_ctor(&self, expr: &Expr) -> Option<Vec<Path>> {
+    fn follow_ctor(&self, expr: &Expr) -> Option<Outcome<Path>> {
         if self.depth >= FOLLOW_DEPTH {
             return None;
         }
@@ -1522,7 +1588,12 @@ impl Engine<'_> {
     }
 
     /// A write is Observe of the RHS at this field (slot follow).
-    fn observe_write(&self, field: &str, expr: &Expr, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
+    fn observe_write(
+        &self,
+        field: &str,
+        expr: &Expr,
+        ctx: ValueCtx,
+    ) -> Outcome<(ValueCtx, Fact)> {
         Slot {
             schema: self.schema,
             fns: self.fns,
@@ -1535,7 +1606,7 @@ impl Engine<'_> {
         .observe(expr, ctx)
     }
 
-    fn try_follow(&self, expr: &Expr, ctx: ValueCtx) -> Option<Vec<Path>> {
+    fn try_follow(&self, expr: &Expr, ctx: ValueCtx) -> Option<Outcome<Path>> {
         if self.depth >= FOLLOW_DEPTH {
             return None;
         }
@@ -1555,10 +1626,19 @@ impl Engine<'_> {
         Some(inner.exec_block(&def.block, ctx, def.name.clone(), true))
     }
 
-    fn cond_paths(&self, cond: &Expr, ctx: ValueCtx, label: &str) -> CondSplit {
+    fn cond_paths(
+        &self,
+        cond: &Expr,
+        ctx: ValueCtx,
+        label: &str,
+    ) -> (Mode, Vec<(ValueCtx, String)>, Vec<(ValueCtx, String)>) {
         match parse_cond(cond, Some(self.subject), &BTreeMap::new()) {
-            Some(c) if self.cond_known(&c) => self.split_cond(&c, ctx, label),
+            Some(c) if self.cond_known(&c) => {
+                let (t, e) = self.split_cond(&c, ctx, label);
+                (Mode::Must, t, e)
+            }
             _ => (
+                Mode::May,
                 vec![(ctx.clone(), format!("{label}.then"))],
                 vec![(ctx, format!("{label}.else"))],
             ),
@@ -1651,7 +1731,7 @@ struct Slot<'a> {
 }
 
 impl Slot<'_> {
-    fn observe(&self, expr: &Expr, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
+    fn observe(&self, expr: &Expr, ctx: ValueCtx) -> Outcome<(ValueCtx, Fact)> {
         let expr = peel(expr);
         if let Some((_, ident, body)) = as_map_closure(expr) {
             let mut binds = self.binds.clone();
@@ -1671,16 +1751,14 @@ impl Slot<'_> {
             // Wrapped in `Some`, it is there — whatever it is.
             return self
                 .observe(inner, ctx)
-                .into_iter()
-                .map(|(c, fact)| (c, there(fact)))
-                .collect();
+                .map(&mut |(c, fact)| (c, there(fact)));
         }
         match expr {
             Expr::Match(m) => self.observe_match(m, ctx),
             Expr::If(i) => self.observe_if(i, ctx),
             Expr::Return(r) => match &r.expr {
                 Some(e) => self.observe(e, ctx),
-                None => vec![(ctx, Fact::Unobserved)],
+                None => Outcome::unit((ctx, Fact::Unobserved)),
             },
             Expr::Block(b) => self.observe_block(&b.block, ctx),
             _ => {
@@ -1688,84 +1766,102 @@ impl Slot<'_> {
                     return ps;
                 }
                 if let Some(f) = resolve_field(expr, self.tuple_subject, &self.binds) {
-                    return vec![(ctx.clone(), fact_of_ctx(&ctx, &f))];
+                    return Outcome::unit((ctx.clone(), fact_of_ctx(&ctx, &f)));
                 }
-                vec![(ctx, fact_with(expr, self.vals))]
+                Outcome::unit((ctx, fact_with(expr, self.vals)))
             }
         }
     }
 
-    fn observe_block(&self, block: &Block, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
+    fn observe_block(&self, block: &Block, ctx: ValueCtx) -> Outcome<(ValueCtx, Fact)> {
         self.observe_stmts(&block.stmts, ctx)
     }
 
-    fn observe_stmts(&self, stmts: &[Stmt], ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
+    fn observe_stmts(&self, stmts: &[Stmt], ctx: ValueCtx) -> Outcome<(ValueCtx, Fact)> {
         if let Some((i, rest)) = leading_if_return(stmts) {
-            let (thens, elses) = self.cond_split(&i.cond, ctx);
-            let mut out = Vec::new();
+            let (mode, thens, elses) = self.cond_split(&i.cond, ctx);
+            let mut arms = Vec::new();
             for (c, _) in thens {
-                out.extend(self.observe_block(&i.then_branch, c));
+                arms.push(self.observe_block(&i.then_branch, c));
             }
             for (c, _) in elses {
-                out.extend(self.observe_stmts(rest, c));
+                arms.push(self.observe_stmts(rest, c));
             }
-            return out;
+            return Outcome::fork(mode, arms);
         }
         match stmts {
-            [] => vec![(ctx, Fact::Unobserved)],
+            [] => Outcome::unit((ctx, Fact::Unobserved)),
             [only] => self.observe_stmt(only, ctx),
             [Stmt::Local(_), tail @ ..] => self.observe_stmts(tail, ctx),
             [head, ..] => self.observe_stmt(head, ctx),
         }
     }
 
-    fn observe_stmt(&self, stmt: &Stmt, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
+    fn observe_stmt(&self, stmt: &Stmt, ctx: ValueCtx) -> Outcome<(ValueCtx, Fact)> {
         match stmt {
             Stmt::Expr(e, _) => self.observe(e, ctx),
-            _ => vec![(ctx, Fact::Unobserved)],
+            _ => Outcome::unit((ctx, Fact::Unobserved)),
         }
     }
 
-    fn observe_if(&self, i: &syn::ExprIf, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
-        let (thens, elses) = self.cond_split(&i.cond, ctx);
-        let mut out = Vec::new();
+    fn observe_if(&self, i: &syn::ExprIf, ctx: ValueCtx) -> Outcome<(ValueCtx, Fact)> {
+        if let Some(runs) = literal_bool(&i.cond) {
+            return if runs {
+                self.observe_block(&i.then_branch, ctx)
+            } else {
+                match &i.else_branch {
+                    Some((_, e)) => self.observe(e, ctx),
+                    None => Outcome::unit((ctx, Fact::Unobserved)),
+                }
+            };
+        }
+        let (mode, thens, elses) = self.cond_split(&i.cond, ctx);
+        let mut arms = Vec::new();
         for (c, _) in thens {
-            out.extend(self.observe_block(&i.then_branch, c));
+            arms.push(self.observe_block(&i.then_branch, c));
         }
         match &i.else_branch {
             Some((_, e)) => {
                 for (c, _) in elses {
-                    out.extend(self.observe(e, c));
+                    arms.push(self.observe(e, c));
                 }
             }
             None => {
                 for (c, _) in elses {
-                    out.push((c, Fact::Unobserved));
+                    arms.push(Outcome::unit((c, Fact::Unobserved)));
                 }
             }
         }
-        out
+        Outcome::fork(mode, arms)
     }
 
-    fn observe_match(&self, m: &syn::ExprMatch, ctx: ValueCtx) -> Vec<(ValueCtx, Fact)> {
-        let field = resolve_field(&m.expr, self.tuple_subject, &self.binds)
-            .unwrap_or_else(|| self.field.to_string());
+    fn observe_match(&self, m: &syn::ExprMatch, ctx: ValueCtx) -> Outcome<(ValueCtx, Fact)> {
+        let resolved = resolve_field(&m.expr, self.tuple_subject, &self.binds);
+        let known_field = resolved
+            .as_deref()
+            .is_some_and(|f| self.schema.fields.iter().any(|sf| sf.name == f));
+        let field = resolved.unwrap_or_else(|| self.field.to_string());
+        let mode = if known_field && m.arms.iter().all(|a| a.guard.is_none()) {
+            Mode::Must
+        } else {
+            Mode::May
+        };
         let covered: Vec<String> = m
             .arms
             .iter()
             .filter_map(|a| pat_str_lits(&a.pat))
             .flatten()
             .collect();
-        let mut out = Vec::new();
+        let mut arms = Vec::new();
         for arm in &m.arms {
             if pat_is_multiple(&arm.pat) {
-                out.push((ctx.clone(), Fact::Unobserved));
+                arms.push(Outcome::unit((ctx.clone(), Fact::Unobserved)));
                 continue;
             }
             if let Some(lits) = pat_str_lits(&arm.pat) {
                 for lit in lits {
                     let c = ctx.clone().lit(&field, lit);
-                    out.extend(self.observe(&arm.body, c));
+                    arms.push(self.observe(&arm.body, c));
                 }
                 continue;
             }
@@ -1775,7 +1871,7 @@ impl Slot<'_> {
                 let pre = covered
                     .iter()
                     .fold(ctx.clone(), |c, l| c.exclude(&field, l));
-                out.extend(
+                arms.push(
                     Slot {
                         schema: self.schema,
                         fns: self.fns,
@@ -1789,25 +1885,34 @@ impl Slot<'_> {
                 );
                 continue;
             }
-            out.push((ctx.clone(), Fact::Unobserved));
+            arms.push(Outcome::unit((ctx.clone(), Fact::Unobserved)));
         }
-        if out.is_empty() {
-            out.push((ctx, Fact::Unobserved));
+        if arms.is_empty() {
+            Outcome::unit((ctx, Fact::Unobserved))
+        } else {
+            Outcome::fork(mode, arms)
         }
-        out
     }
 
-    fn cond_split(&self, cond: &Expr, ctx: ValueCtx) -> CondSplit {
+    fn cond_split(
+        &self,
+        cond: &Expr,
+        ctx: ValueCtx,
+    ) -> (Mode, Vec<(ValueCtx, String)>, Vec<(ValueCtx, String)>) {
         match parse_cond(cond, self.tuple_subject, &self.binds) {
-            Some(c) if cond_fields_known(&c, self.schema) => split_cond(&c, ctx, "slot"),
+            Some(c) if cond_fields_known(&c, self.schema) => {
+                let (t, e) = split_cond(&c, ctx, "slot");
+                (Mode::Must, t, e)
+            }
             _ => (
+                Mode::May,
                 vec![(ctx.clone(), "then".into())],
                 vec![(ctx, "else".into())],
             ),
         }
     }
 
-    fn follow(&self, expr: &Expr, ctx: ValueCtx) -> Option<Vec<(ValueCtx, Fact)>> {
+    fn follow(&self, expr: &Expr, ctx: ValueCtx) -> Option<Outcome<(ValueCtx, Fact)>> {
         if self.depth >= FOLLOW_DEPTH {
             return None;
         }

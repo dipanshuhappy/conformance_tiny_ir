@@ -832,16 +832,25 @@ fn a_block_tail_in_the_middle_of_a_fn_is_not_a_return() {
         let body = format!(r#"m.kind = "hi".into(); if go() {then} m.name = Some("Ada".into()); m"#);
         assert_eq!(built(&body), [], "both paths go on to write the name: {then}");
     }
-    // …and a real illegal ending is still seen through the same shape.
+    // An unread `if go()` with one legal and one illegal arm is May → CannotTell, not a false Fail.
     let body = r#"m.kind = "hi".into(); m.name = Some("Ada".into()); if go() { m.name = None } m"#;
+    assert_eq!(built(body), [cannot_tell("name")]);
+    // When the condition reads a Schema field (Must), the illegal arm Fails.
+    let body = r#"m.name = Some("Ada".into()); if m.kind == "hi" { m.name = None } else { m.kind = "bye".into(); } m"#;
     assert_eq!(built(body), [fail("name")]);
 }
 
 #[test]
 fn a_write_in_a_loop_body_is_a_write() {
-    assert_eq!(built(&format!("{HI_ADA} while go() {{ m.name = None; }} m")), [fail("name")]);
-    assert_eq!(built(&format!(r#"{HI_ADA} while go() {{ m.kind = "nope".into(); }} m"#)), [fail("kind")]);
+    // `while go()` is May: 0 trips is legal, 1+ trips is illegal → CannotTell (never a false Pass or false Fail).
+    assert_eq!(built(&format!("{HI_ADA} while go() {{ m.name = None; }} m")), [cannot_tell("name")]);
+    assert_eq!(built(&format!(r#"{HI_ADA} while go() {{ m.kind = "nope".into(); }} m"#)), [cannot_tell("kind")]);
+    // `for _ in 0..3` enters at least once: proven Fail!
     assert_eq!(built(&format!(r#"{HI_ADA} for _ in 0..3 {{ m.kind = "nope".into() }} m"#)), [fail("kind")]);
+    // `while go()` where BOTH 0-trip and 1-trip are illegal: proven Fail!
+    assert!(built(r#"m.kind = "hi".into(); m.name = None; while go() { m.kind = "nope".into(); } m"#)
+        .iter()
+        .any(|(k, _)| *k == FindingKind::Fail));
 }
 
 /// `loop` has no "zero trips" path: its body always runs. So the name this one
@@ -853,13 +862,19 @@ fn a_loop_that_always_fixes_the_photo_does_not_fail() {
 }
 
 /// The illegal value only appears on the second trip: hi → bye → nope. One
-/// trip round the body would call this legal.
+/// trip round the body would call this legal. Under `while go()` (May), seeing
+/// the second-trip bug prevents a false Pass (CannotTell); under a guaranteed
+/// two-trip `loop` it Fails.
 #[test]
 fn a_loop_is_followed_until_no_new_photo_appears() {
     let body = format!(
         r#"{HI_ADA} while go() {{ if m.kind == "hi" {{ m.kind = "bye".into(); }} else {{ m.kind = "nope".into(); }} }} m"#
     );
-    assert_eq!(built(&body), [fail("kind")]);
+    assert_eq!(built(&body), [cannot_tell("kind")]);
+    let guaranteed = format!(
+        r#"{HI_ADA} loop {{ if m.kind == "hi" {{ m.kind = "bye".into(); }} else {{ m.kind = "nope".into(); break; }} }} m"#
+    );
+    assert_eq!(built(&guaranteed), [fail("kind")]);
 }
 
 /// hi → bye → hi → … never settles on one value, and never needs to: after two
@@ -880,17 +895,21 @@ fn break_and_continue_leave_the_rest_of_the_body_unrun() {
     // after `continue`, likewise — on every trip
     let body = format!("{HI_ADA} for _ in xs {{ continue; m.name = None; }} m");
     assert_eq!(built(&body), []);
-    // but a trip that does not break runs on, and its write is seen at the exit
+    // under unread `if go()` (May), breaking on trip 1 is legal while continuing fails → CannotTell
     let body = format!(r#"{HI_ADA} loop {{ if go() {{ break; }} m.kind = "nope".into(); }} m"#);
-    assert_eq!(built(&body), [fail("kind")]);
-    // and a trip that does not `continue` reaches the write
+    assert_eq!(built(&body), [cannot_tell("kind")]);
+    // under unread `for _ in xs` + `if skip()`, 0 trips is legal while non-skip fails → CannotTell
     let body = format!("{HI_ADA} for _ in xs {{ if skip() {{ continue; }} m.name = None; }} m");
-    assert_eq!(built(&body), [fail("name")]);
+    assert_eq!(built(&body), [cannot_tell("name")]);
 }
 
 #[test]
 fn a_return_inside_a_loop_is_an_ending_photo() {
+    // Unread `while go()` / `if bad()` is May → CannotTell (never a false Pass)
     let body = format!("{HI_ADA} while go() {{ if bad() {{ m.name = None; return m; }} }} m");
+    assert_eq!(built(&body), [cannot_tell("name")]);
+    // Guaranteed `loop` returning immediately with the illegal photo Fails
+    let body = format!("{HI_ADA} loop {{ m.name = None; return m; }}");
     assert_eq!(built(&body), [fail("name")]);
 }
 
@@ -909,13 +928,14 @@ fn a_labeled_break_leaves_the_loop_it_names() {
 /// made on the way round may not be dropped with it.
 #[test]
 fn a_rewrite_finding_made_inside_a_loop_survives_a_repeated_photo() {
+    // Under `for _ in 0..3` (enters at least once), the illegal rewrite Fails.
     let src = r#"
         fn f(mut r: R) -> R {
             if r.version == "2.3.1" {
                 return r;
             }
             r.cancel = "09".into();
-            while go() {
+            for _ in 0..3 {
                 r.cancel = "07".into();
                 r.cancel = "09".into();
             }
@@ -925,6 +945,18 @@ fn a_rewrite_finding_made_inside_a_loop_survives_a_repeated_photo() {
     let report = eval_unfold(&remap_schema(), src).unwrap();
     assert!(
         report.fails().any(|f| f.field == "cancel"),
+        "{:?}",
+        report.findings
+    );
+    // Under unread `while go()` (May), 0 trips has no rewrite while 1+ trips fails → CannotTell (not dropped!).
+    let may_src = src.replace("for _ in 0..3", "while go()");
+    let report = eval_unfold(&remap_schema(), &may_src).unwrap();
+    assert!(report.ok(), "{:?}", report.findings);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Undecidable && f.field == "cancel"),
         "{:?}",
         report.findings
     );
@@ -1115,29 +1147,32 @@ fn a_helper_in_the_file_is_followed_wherever_it_is_called() {
 /// path, and a string pattern on a field narrows the photo like a test does.
 #[test]
 fn a_match_statement_is_walked_arm_by_arm() {
-    // the scrutinee cannot be read: every arm may run
+    // the scrutinee cannot be read (May): one arm passes and one fails → CannotTell (never a false Pass or Fail)
     let body = format!("{HI_ADA} match x {{ 1 => {{ m.name = None; }} _ => {{}} }} m");
-    assert_eq!(built(&body), [fail("name")]);
+    assert_eq!(built(&body), [cannot_tell("name")]);
+    // unread scrutinee where EVERY arm fails → proven Fail!
+    let body = format!(r#"{HI_ADA} match x {{ 1 => {{ m.name = None; }} _ => {{ m.kind = "nope".into(); }} }} m"#);
+    assert!(built(&body).iter().any(|(k, _)| *k == FindingKind::Fail));
     // the kind is known to be hi: only that arm runs
     let body = format!(r#"{HI_ADA} match m.kind.as_str() {{ "hi" => {{ m.name = None; }} _ => {{ m.kind = "nope".into(); }} }} m"#);
     assert_eq!(built(&body), [fail("name")]);
     // the kind is known to be bye: the hi arm cannot run, and writes nothing
     let body = r#"m.kind = "bye".into(); match m.kind.as_str() { "hi" => { m.kind = "nope".into(); } _ => {} } m"#;
     assert_eq!(built(body), []);
-    // nobody wrote the kind: each arm takes its share
+    // nobody wrote the kind: each arm takes its share (Must)
     let body = r#"match m.kind.as_str() { "hi" => { m.name = None; } _ => { m.kind = "bye".into(); } } m"#;
     assert_eq!(built(body), [fail("name")]);
-    // an arm with a guard may decline, so the next arm still sees hi
+    // an arm with an unread guard may decline (May): one arm fixes kind, the next clears name → CannotTell
     let body = format!(
         r#"{HI_ADA} match m.kind.as_str() {{ "hi" if flag() => {{ m.kind = "bye".into(); }} "hi" => {{ m.name = None; }} _ => {{}} }} m"#
     );
-    assert_eq!(built(&body), [fail("name")]);
-    // as the last line of the fn, each arm's value is an ending
+    assert_eq!(built(&body), [cannot_tell("name")]);
+    // as the last line of the fn, unread match with one legal and one illegal arm is May → CannotTell
     let body = format!("{HI_ADA} match x {{ 1 => m, _ => {{ m.name = None; m }} }}");
-    assert_eq!(built(&body), [fail("name")]);
-    // `break` inside an arm leaves the loop around the match
+    assert_eq!(built(&body), [cannot_tell("name")]);
+    // `break` inside an unread match inside a loop is May → CannotTell
     let body = format!(r#"{HI_ADA} loop {{ match x {{ 1 => break, _ => {{ m.kind = "nope".into(); }} }} }} m"#);
-    assert_eq!(built(&body), [fail("kind")]);
+    assert_eq!(built(&body), [cannot_tell("kind")]);
 }
 
 /// Binding the subject to a fn that splits keeps every path, not the first.
@@ -1145,11 +1180,11 @@ fn a_match_statement_is_walked_arm_by_arm() {
 fn a_let_that_rebinds_the_subject_keeps_every_path() {
     let src = r#"
         fn pick(mut m: Msg) -> Msg {
-            if go() { m.name = Some("Ada".into()); return m; }
-            m.name = None;
+            if m.kind == "hi" { m.name = None; return m; }
+            m.name = Some("Ada".into());
             m
         }
-        fn build(mut m: Msg) -> Msg { m.kind = "hi".into(); let m = pick(m); m }
+        fn build(mut m: Msg) -> Msg { let m = pick(m); m }
     "#;
     let report = eval_unfold(&msg_toy_schema(), src).unwrap();
     assert!(report.fails().any(|f| f.field == "name" && f.site.as_deref().is_some_and(|s| s.starts_with("build"))),
@@ -1311,8 +1346,15 @@ fn a_value_bound_by_let_is_followed_to_the_end_of_its_block() {
     // changed after it is made: the photo is where it ends up
     assert_eq!(fails_in(r#"fn c2() { let mut m = Msg { kind: "bye".into(), name: None }; m.kind = "hi".into(); send(&m); }"#), ["name @ c2"]);
     assert_eq!(built_src(r#"fn c3() { let mut m = Msg { kind: "hi".into(), name: None }; m.name = Some("Ada".into()); send(&m); }"#), []);
-    // every path is its own
-    assert_eq!(fails_in(r#"fn c4(x: bool) { let mut m = Msg { kind: "hi".into(), name: Some("Ada".into()) }; if x { m.name = None; } send(&m); }"#), ["name @ c4"]);
+    // unread `if x` with one legal and one illegal arm is May → CannotTell (never a false Pass or false Fail)
+    let c4 = built_src(r#"fn c4(x: bool) { let mut m = Msg { kind: "hi".into(), name: Some("Ada".into()) }; if x { m.name = None; } send(&m); }"#);
+    assert!(c4.iter().all(|(k, _, _)| *k != FindingKind::Fail), "{c4:?}");
+    assert!(c4.iter().any(|(k, f, _)| *k == FindingKind::Undecidable && f == "name"), "{c4:?}");
+    // unread `if x` where BOTH arms are illegal → proven Fail!
+    assert_eq!(
+        fails_in(r#"fn c5(x: bool) { let mut m = Msg { kind: "hi".into(), name: Some("Ada".into()) }; if x { m.name = None; } else { m.kind = "nope".into(); } send(&m); }"#),
+        ["kind @ c5", "name @ c5"]
+    );
 }
 
 #[test]
@@ -1443,11 +1485,67 @@ fn a_for_over_a_literal_range_knows_whether_it_enters() {
 }
 
 /// Only a literal says. A condition or range the walk cannot read keeps both
-/// paths, exactly as before.
+/// arms as a `May` fork: never a false Pass, and never a false Fail when one
+/// arm is legal. When BOTH arms are illegal, it still proves Fail.
 #[test]
 fn a_test_the_walk_cannot_read_still_takes_both_paths() {
     let body = r#"m.kind = "hi".into(); m.name = None; if go() { m.name = Some("Ada".into()); } m"#;
-    assert_eq!(built(body), [fail("name")], "the else path is real");
+    assert_eq!(built(body), [cannot_tell("name")], "mixed May branch is CannotTell");
     let body = r#"m.kind = "hi".into(); m.name = None; for _ in 0..n { m.name = Some("Ada".into()); } m"#;
-    assert!(built(body).contains(&fail("name")), "zero trips is real when the range is not known");
+    assert_eq!(built(body), [cannot_tell("name")], "zero trips is possible when the range is not known");
+    // Both arms of an unread `if go()` illegal → proven Fail!
+    let body = r#"if go() { m.kind = "hi".into(); m.name = None; } else { m.kind = "nope".into(); } m"#;
+    assert!(built(body).iter().any(|(k, _)| *k == FindingKind::Fail));
+}
+
+/// Walking inside in-crate value helpers (`fn secret() -> String`):
+/// - deterministic `"bye"` kills the dead `if m.kind == "hi"` arm (Pass).
+/// - branching on unread `if go()` returns a `May` Outcome (CannotTell, no false Fail).
+#[test]
+fn in_crate_value_helper_resolves_literal_and_propagates_may() {
+    let always_bye = r#"
+        fn secret() -> String { "bye".into() }
+        fn f(mut m: Msg) -> Msg {
+            m.kind = secret();
+            if m.kind == "hi" { m.name = None; }
+            m
+        }
+    "#;
+    let report = eval_unfold_named(&msg_toy_schema(), always_bye, "f").unwrap();
+    assert!(report.findings.is_empty(), "secret() is always bye: {:?}", report.findings);
+
+    let maybe_hi = r#"
+        fn secret() -> String { if go() { "bye".into() } else { "hi".into() } }
+        fn f(mut m: Msg) -> Msg {
+            m.kind = secret();
+            if m.kind == "hi" { m.name = None; }
+            m
+        }
+    "#;
+    let report = eval_unfold_named(&msg_toy_schema(), maybe_hi, "f").unwrap();
+    assert!(report.ok(), "unread go() inside secret() is May, not Fail: {:?}", report.findings);
+    assert!(
+        report.findings.iter().any(|f| f.kind == FindingKind::Undecidable),
+        "{:?}",
+        report.findings
+    );
+}
+
+/// Smart loop widening: past the cap, only fields the loop body can write are
+/// forgotten. A field set before the loop and untouched by the body stays known.
+#[test]
+fn smart_loop_widening_preserves_untouched_fields() {
+    let mut arms = String::new();
+    for i in 0..40 {
+        arms.push_str(&format!(r#"if m.name == Some("n{i}") {{ m.name = Some("n{}".into()); }} else "#, i + 1));
+    }
+    arms.push_str(r#"{ m.name = Some("n0".into()); }"#);
+    // `m.kind` is set to illegal `"nope"` before the loop; the loop only touches `m.name`.
+    let src = format!(r#"fn f(mut m: Msg) -> Msg {{ m.kind = "nope".into(); while go() {{ {arms} }} m }}"#);
+    let report = eval_unfold(&msg_toy_schema(), &src).unwrap();
+    assert!(
+        report.fails().any(|f| f.field == "kind"),
+        "m.kind was never touched by the loop, so widening must keep it: {:?}",
+        report.findings
+    );
 }
